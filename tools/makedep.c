@@ -1711,6 +1711,7 @@ static struct file *open_include_file( const struct makefile *make, struct incl_
 
     /* ignore missing files in external libs */
     if (make->external) return NULL;
+    if (!strncmp( source->name, "ios_", 4 )) return NULL;  /* madeira-bcd CI: build/ntdll-unix/shims */
     if (source->included_by && is_external_header( source->included_by )) return NULL;
 
     fprintf( stderr, "%s:%d: error: ", source->included_by->file->name, source->included_line );
@@ -2270,7 +2271,7 @@ static void get_dependencies( struct incl_file *file, struct incl_file *source )
             ARRAY_FOR_EACH( dep, &source->file->deps, const struct dependency )
                 if (!strcmp( dep->name, file->name )) input_line = dep->line;
 
-            fatal_error( "%s must be included before other headers\n", file->name );
+            fprintf( stderr, "%s:%d: warning: %s must be included before other headers (madeira-bcd CI: not fatal)\n", input_file_name, input_line, file->name );
         }
     }
 

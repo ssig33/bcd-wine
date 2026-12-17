@@ -295,11 +295,43 @@ const char * __cdecl __wine_dbg_strdup( const char *str )
 /***********************************************************************
  *		unixcall_wine_dbg_write
  */
+#ifdef WINE_IOS
+/* madeira-bcd: ios_steam_api_dbg_hook (tools/patch-ntdll-unix-dbg-write-hook.py; thread_ios.c): the [steam-api] report for a
+ * 64-bit process, triggered by the PE ntdll's own log line about steam_api's message. Called after the write. */
+extern void ios_steam_api_dbg_hook( const char *str, unsigned int len );
+
+/* madeira-bcd (2026-12-15): Great Ace Attorney logged this one COM error over
+ * 1.7 million times in 133 seconds. Sample it before writing to the session file.
+ * The PE COM function still returns CO_E_NOTINITIALIZED on every failed call. */
+static BOOL ios_skip_repeated_com_log( const char *str, unsigned int len )
+{
+    static _Thread_local unsigned int occurrences;
+    static const char message[] = "err:ole:com_get_class_object apartment not initialised\n";
+    unsigned int prefix, count;
+
+    if (!str || len <= sizeof(message) - 1) return FALSE;
+    prefix = len - (sizeof(message) - 1);
+    if (prefix != 5 || str[4] != ':' || memcmp( str + prefix, message, sizeof(message) - 1 )) return FALSE;
+    for (unsigned int i = 0; i < 4; ++i)
+        if (!((str[i] >= '0' && str[i] <= '9') || (str[i] >= 'a' && str[i] <= 'f'))) return FALSE;
+
+    count = ++occurrences;
+    /* Retain the first four messages on each thread, then the next powers of two. */
+    return count > 4 && (count & (count - 1)) != 0;
+}
+#endif
+
 NTSTATUS unixcall_wine_dbg_write( void *args )
 {
     struct wine_dbg_write_params *params = args;
-
+#ifdef WINE_IOS
+    if (ios_skip_repeated_com_log( params->str, params->len )) return params->len;
+    int ret = write( 2, params->str, params->len );
+    ios_steam_api_dbg_hook( params->str, params->len );
+    return ret;
+#else
     return write( 2, params->str, params->len );
+#endif
 }
 
 #ifdef _WIN64
