@@ -139,21 +139,31 @@ struct ec_stack_window
  * own is the CHPE CPU-area page: thread_ios.c places the 0x58-byte area at the
  * base of a committed 0x40000 region with the x64 context inline at +0x50, and
  * FEX then replaces that region's stack with its own, leaving the bytes after
- * the context unused. The state lives there, aligned, never allocated, never
- * aliased. A thread with no CPU area (not an EC thread) gets a static fallback,
- * i.e. the pre-ml617 permissive behaviour. */
+ * the context unused. In Wine 12 dispatch_emulation() treats ContextAmd64 as a
+ * full struct xcontext (ARM64EC_NT_CONTEXT + CONTEXT_EX + aligned XSTATE,
+ * 0x670 bytes), NOT just ARM64EC_NT_CONTEXT (0x4d0 bytes) -- placing this
+ * struct at +sizeof(ARM64EC_NT_CONTEXT) landed directly on top of c_ex, so
+ * KiUserEmulationDispatcher overwrote ec_win.lo/hi/emu_lo with CONTEXT_EX
+ * chunks and broke C++ SEH unwinds (e.g. Ghost of Tsushima DStorageCore.dll)
+ * while ec_stack_window_begin() clobbered ContextAmd64's CONTEXT_EX/XSTATE.
+ * Placing it after sizeof(struct xcontext) (+0x6c0..+0x708) keeps it disjoint
+ * from xcontext and well inside the first 4 KB CPU-area page before
+ * EmulatorStackLimit (+0x1000). A thread with no CPU area (not an EC thread)
+ * gets a static fallback, i.e. the pre-ml617 permissive behaviour. */
 struct ec_thread_state
 {
     struct ec_stack_window win;
     int root_used;          /* ml633: terminal root frame accepted once per walk */
 };
+C_ASSERT( FIELD_OFFSET( CHPE_V2_CPU_AREA_INFO, EmulatorDataInline ) + sizeof(struct xcontext)
+          + 16 + sizeof(struct ec_thread_state) <= 0x1000 );
 static struct ec_thread_state ec_state_fallback;
 static inline struct ec_thread_state *ec_state( void )
 {
     CHPE_V2_CPU_AREA_INFO *area = get_arm64ec_cpu_area();
     ULONG_PTR p;
     if (!area) return &ec_state_fallback;
-    p = (ULONG_PTR)area + FIELD_OFFSET( CHPE_V2_CPU_AREA_INFO, EmulatorDataInline ) + sizeof(ARM64EC_NT_CONTEXT);
+    p = (ULONG_PTR)area + FIELD_OFFSET( CHPE_V2_CPU_AREA_INFO, EmulatorDataInline ) + sizeof(struct xcontext);
     p = (p + 15) & ~(ULONG_PTR)15;
     return (struct ec_thread_state *)p;
 }
