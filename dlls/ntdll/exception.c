@@ -99,6 +99,46 @@ static const char *debugstr_exception_code( DWORD code )
 }
 
 
+
+/* madeira-bcd: [veh] add (tools/patch-wine-veh-add-log.py, round 624, agent A S13: osu! SV6C4C, Deadpool, Diablo II): which of the
+ * program's own modules registers an exception handler, so a log can say whose handler took an exception. Windows' and Wine's own files
+ * (a path under \windows\) are left out; a handler in no module (JIT code) says so. 16 lines a process at most; log only. */
+static BOOL bcd_veh_system_path( const UNICODE_STRING *path )
+{
+    static const WCHAR win[] = L"\\windows\\";
+    unsigned int i, j, n = path->Buffer ? path->Length / sizeof(WCHAR) : 0;
+
+    for (i = 0; i + 9 <= n; i++)
+    {
+        for (j = 0; j < 9; j++)
+        {
+            WCHAR c = path->Buffer[i + j];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != win[j]) break;
+        }
+        if (j == 9) return TRUE;
+    }
+    return FALSE;
+}
+
+static void bcd_veh_log_owner( const char *what, ULONG first, const void *func )
+{
+    static LONG told;
+    LDR_DATA_TABLE_ENTRY *mod;
+
+    if (!func || told >= 16) return;
+    if (LdrFindEntryForAddress( func, &mod ))
+    {
+        if (InterlockedIncrement( &told ) <= 16)
+            ERR( "[veh] add %s first=%u handler=%p in no module (generated code)\n", what, (unsigned int)first, func );
+        return;
+    }
+    if (bcd_veh_system_path( &mod->FullDllName )) return;
+    if (InterlockedIncrement( &told ) > 16) return;
+    ERR( "[veh] add %s first=%u handler=%p = %s+%#lx\n", what, (unsigned int)first, func, debugstr_w( mod->BaseDllName.Buffer ),
+         (unsigned long)((const char *)func - (const char *)mod->DllBase) );
+}
+
 static VECTORED_HANDLER *add_vectored_handler( LIST_ENTRY *handler_list, ULONG first,
                                                PVECTORED_EXCEPTION_HANDLER func )
 {
@@ -215,7 +255,91 @@ static LONG call_vectored_handlers( EXCEPTION_RECORD *rec, CONTEXT *context )
 
         TRACE( "calling handler at %p code=%lx flags=%lx\n",
                func, rec->ExceptionCode, rec->ExceptionFlags );
-        ret = call_vectored_handler( &except_ptrs, func );
+#ifdef __arm64ec__
+        /* iOS-Madeira ml409 (#66): second bracket point — see [ki-path] in
+         * signal_arm64ec.c. Vectored handlers are guest x64 code running under
+         * the emulator with a pointer to the live dispatch context; log Rsp
+         * around each call to catch the corruptor in the act. AV-only, capped. */
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        {
+            static LONG veh_n;
+            if (veh_n < 60 && InterlockedIncrement( &veh_n ) <= 60)
+                ERR( "[veh] calling handler %p ctx=%p Rsp=%p Rip=%p\n", func, context,
+                     (void *)(ULONG_PTR)context->Rsp, (void *)(ULONG_PTR)context->Rip );
+        }
+#endif
+#ifdef __arm64ec__
+        /* iOS-Madeira ml418 (#66 CAUGHT): the ml418 freeze was traced to this
+         * exact call.  SDL3's handler returned 0 with the context intact; the
+         * next handler (chrome_elf+0x312c0 = Crashpad's) returned 0 with the
+         * context WRECKED — Rsp's high dword replaced by 1 (0x73DBBAFBA0 →
+         * 0x1DBBAFBA0) and Rip/Rbp/R12 replaced by FEX-host-band addresses.
+         * call_seh_handlers then walked that garbage, declared the context
+         * bogus and killed the thread; it died holding locks and the whole
+         * emulated world parked behind it for the remaining 4 hours.
+         *
+         * A handler returning EXCEPTION_CONTINUE_SEARCH has no business
+         * rewriting the context the rest of the chain must walk, so snapshot
+         * it and put it back when what came out is impossible: Rip in the FEX
+         * host band [0x7c00000000,0x8000000000) or Rsp outside the thread's
+         * own stack.  Restoring keeps the SEH walk on a sane context, which
+         * is the difference between "one guest exception" and "the process
+         * freezes".  The dump is the evidence for the mechanism (ARM64-over-
+         * AMD64 context overlay is the leading theory: at AMD64 Rip's offset
+         * 0xf8 an ARM64_NT_CONTEXT holds Lr, and at Rsp's 0x98 it holds X19). */
+        CONTEXT veh_saved = *context;
+#endif
+        ret = func( &except_ptrs );
+#ifdef __arm64ec__
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        {
+            static LONG vehr_n;
+            if (vehr_n < 60 && InterlockedIncrement( &vehr_n ) <= 60)
+                ERR( "[veh] handler %p returned %x Rsp=%p Rip=%p\n", func, (unsigned int)ret,
+                     (void *)(ULONG_PTR)context->Rsp, (void *)(ULONG_PTR)context->Rip );
+        }
+        if (ret != EXCEPTION_CONTINUE_EXECUTION &&
+            (context->Rip != veh_saved.Rip || context->Rsp != veh_saved.Rsp))
+        {
+            const ULONG64 host_lo = 0x7c00000000ull, host_hi = 0x8000000000ull;
+            TEB *teb = NtCurrentTeb();
+            BOOL bad_rip = (context->Rip >= host_lo && context->Rip < host_hi);
+            BOOL bad_rsp = (context->Rsp >= (ULONG64)(ULONG_PTR)teb->DeallocationStack &&
+                            context->Rsp <= (ULONG64)(ULONG_PTR)teb->Tib.StackBase) ? FALSE : TRUE;
+            static LONG vehc_n;
+            LONG n = InterlockedIncrement( &vehc_n );
+
+            if (n <= 8)
+            {
+                const ULONG64 *raw = (const ULONG64 *)context;
+                unsigned int i;
+                ERR( "[veh-corrupt] #%d handler %p ret=%x WRECKED the context: "
+                     "Rip %p -> %p, Rsp %p -> %p, Rbp %p -> %p, R12 %p -> %p (bad_rip=%d bad_rsp=%d)\n",
+                     (int)n, func, (unsigned int)ret,
+                     (void *)(ULONG_PTR)veh_saved.Rip, (void *)(ULONG_PTR)context->Rip,
+                     (void *)(ULONG_PTR)veh_saved.Rsp, (void *)(ULONG_PTR)context->Rsp,
+                     (void *)(ULONG_PTR)veh_saved.Rbp, (void *)(ULONG_PTR)context->Rbp,
+                     (void *)(ULONG_PTR)veh_saved.R12, (void *)(ULONG_PTR)context->R12,
+                     bad_rip, bad_rsp );
+                /* Raw words 0x78..0x140 — the window holding Rsp(0x98),
+                 * Rbp(0xa0), R12(0xd8) and Rip(0xf8).  If an ARM64 context was
+                 * laid over this one, these words are X17..X30/Sp/Pc and the
+                 * overlay proves itself offline. */
+                for (i = 0x78 / 8; i <= 0x140 / 8; i += 4)
+                    ERR( "[veh-corrupt]   +0x%03x: %016llx %016llx %016llx %016llx\n",
+                         i * 8, (unsigned long long)raw[i], (unsigned long long)raw[i + 1],
+                         (unsigned long long)raw[i + 2], (unsigned long long)raw[i + 3] );
+            }
+
+            if (bad_rip || bad_rsp)
+            {
+                *context = veh_saved;
+                if (n <= 20)
+                    ERR( "[veh-restore] #%d context restored after handler %p — SEH walk continues "
+                         "on the pre-handler context (was: thread kill + world freeze)\n", (int)n, func );
+            }
+        }
+#endif
         TRACE( "handler at %p returned %lx\n", func, ret );
 
         RtlEnterCriticalSection( &vectored_handlers_section );
@@ -251,6 +375,48 @@ static const char *debugstr_addr( const void *addr )
     }
     return wine_dbg_sprintf( "%p", addr );
 }
+#ifdef __aarch64__
+/* iOS-Madeira, WoW64 guest window — DEFENCE IN DEPTH ONLY.  Built into the
+ * native ARM64 ntdll, which is the WoW64 host on this port; the ARM64EC and
+ * 32-bit builds get the constant-FALSE stub below.
+ *
+ * Several exception codes carry pointers in ExceptionInformation[], and the
+ * conversion that turns a 32-bit guest address into a host one belongs at the
+ * wow64 boundary (exception_record_32to64).  If one is ever missed, this
+ * function dereferences a guest address as a host pointer and takes a SEGV in
+ * the middle of exception dispatch — an expensive fault/dump cycle per raise,
+ * and the information is lost anyway.
+ *
+ * In a process that owns a guest window B (the single source of truth is
+ * ProcessWineIosWowGuestBase), a sub-4 GB value in a NATIVE record is an exact
+ * impossibility, not a heuristic: XNU's mandatory 4 GB __PAGEZERO means no
+ * host mapping can ever exist below 4 GB.  Refuse the dereference and say so.
+ * B is 0 — and this always returns FALSE — on every build and every process
+ * that keeps the classic WoW64 identity (the query is made once, on the first
+ * exception that carries a sub-4 GB value in one of these slots). */
+static BOOL unconverted_guest_ptr( ULONG_PTR val )
+{
+    static ULONG_PTR guest_base = ~(ULONG_PTR)0;
+
+    if (!val || val >= (ULONG_PTR)0x100000000ull) return FALSE;
+    if (guest_base == ~(ULONG_PTR)0)
+    {
+        ULONG_PTR base = 0;
+
+        if (NtQueryInformationProcess( NtCurrentProcess(), ProcessWineIosWowGuestBase,
+                                       &base, sizeof(base), NULL ))
+            base = 0;
+        guest_base = base;
+    }
+    if (!guest_base) return FALSE;
+    ERR( "[exc-info] refusing to dereference %p: a 32-bit GUEST address reached native "
+         "exception dispatch unconverted (wow64 exception_record_32to64)\n", (void *)val );
+    return TRUE;
+}
+#else
+static BOOL unconverted_guest_ptr( ULONG_PTR val ) { return FALSE; }
+#endif
+
 
 /*******************************************************************
  *		dispatch_exception
@@ -263,10 +429,18 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     switch (rec->ExceptionCode)
     {
     case EXCEPTION_WINE_STUB:
+        if (unconverted_guest_ptr( rec->ExceptionInformation[0] )) break;
+        {   /* madeira-bcd: [import-stub] (tools/patch-wine-loader-import-diag.py, round 660 M024): which module called the stub */
+            extern void ios_import_stub_caller( void *pc, const char *dll );
+            ios_import_stub_caller( rec->ExceptionAddress, (const char *)rec->ExceptionInformation[0] );
+        }
         if (rec->ExceptionInformation[1] >> 16)
-            MESSAGE( "wine: Call from %s to unimplemented function %s.%s, aborting\n",
-                     debugstr_addr( rec->ExceptionAddress ),
+        {
+            if (unconverted_guest_ptr( rec->ExceptionInformation[1] )) break;
+            MESSAGE( "wine: Call from %p to unimplemented function %s.%s, aborting\n",
+                     rec->ExceptionAddress,
                      (char *)rec->ExceptionInformation[0], (char *)rec->ExceptionInformation[1] );
+        }
         else
             MESSAGE( "wine: Call from %s to unimplemented function %s.%u, aborting\n",
                      debugstr_addr( rec->ExceptionAddress ),
@@ -279,6 +453,7 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
             const char *name = (char *)rec->ExceptionInformation[1];
             DWORD tid = (DWORD)rec->ExceptionInformation[2];
 
+            if (unconverted_guest_ptr( rec->ExceptionInformation[1] )) break;
             if (tid == -1 || tid == GetCurrentThreadId())
                 WARN_(threadname)( "Thread renamed to %s\n", debugstr_a(name) );
             else
@@ -288,10 +463,12 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
         break;
 
     case DBG_PRINTEXCEPTION_C:
+        if (unconverted_guest_ptr( rec->ExceptionInformation[1] )) break;
         WARN( "%s\n", debugstr_an((char *)rec->ExceptionInformation[1], rec->ExceptionInformation[0] - 1) );
         break;
 
     case DBG_PRINTEXCEPTION_WIDE_C:
+        if (unconverted_guest_ptr( rec->ExceptionInformation[1] )) break;
         WARN( "%s\n", debugstr_wn((WCHAR *)rec->ExceptionInformation[1], rec->ExceptionInformation[0] - 1) );
         break;
 
@@ -311,6 +488,53 @@ NTSTATUS WINAPI dispatch_exception( EXCEPTION_RECORD *rec, CONTEXT *context )
     for (i = 0; i < min( EXCEPTION_MAXIMUM_PARAMETERS, rec->NumberParameters ); i++)
         TRACE( " info[%ld]=%p\n", i, (void *)rec->ExceptionInformation[i] );
     TRACE_CONTEXT( context );
+
+    /* iOS-Madeira ml604: FAST-FAIL MUST KILL THE PROCESS, NOT UNWIND.
+     *
+     * STATUS_STACK_BUFFER_OVERRUN is what `int 0x29` (__fastfail) and the /GS
+     * cookie check raise.  On real Windows this NEVER runs VEH or frame-based
+     * SEH — with no debugger attached the process is terminated on the spot.
+     * We were treating it as an ordinary exception and unwinding through guest
+     * SEH, which is simply wrong, and here it is catastrophic:
+     *
+     *   ml603 (db 7268): chrome_elf+0x93ba5 does `mov ecx,7; int 0x29`
+     *   (FAST_FAIL_FATAL_APP_EXIT).  Webhelper thread 00d4 alternated 1,277
+     *   c0000409 fast-fails with AVs inside FEX, each unwinding through SEH,
+     *   until it exhausted its 8MB stack (c00000fd) and died — WHILE OWNING
+     *   ntdll's global fls_section.  Then:
+     *       029c holds loader_section, waits forever on fls_section (owner dead)
+     *       CrBrowserMain 00b0 waits on loader_section
+     *   and Steam's UI stopped presenting for good.  Every Windows "process"
+     *   here is a pseudo-process in ONE Mach task, so a thread that dies
+     *   holding a process-global lock strands it permanently.
+     *
+     * Terminating the whole pseudo-process is both correct Windows semantics
+     * and the only safe option in this architecture: killing just the faulting
+     * thread is exactly what stranded the lock.  Steam restarts webhelper.
+     *
+     * NOT gated to webhelper on purpose — fast-fail is process-fatal for every
+     * Windows process, so gating it per-app would be a per-app hack AND would
+     * leave the same stranded-lock bug live everywhere else.
+     */
+    if (rec->ExceptionCode == STATUS_STACK_BUFFER_OVERRUN)
+    {
+        static LONG ff_reentry;
+        ULONG_PTR ff_code = rec->NumberParameters ? rec->ExceptionInformation[0] : ~(ULONG_PTR)0;
+
+        ERR( "[fast-fail] ml604 code=%Iu addr=%p — terminating this pseudo-process "
+             "(fast-fail bypasses VEH/SEH on Windows; unwinding it stranded fls_section in ml603)\n",
+             ff_code, rec->ExceptionAddress );
+
+        /* If we are ever back here, termination did not take — say so loudly
+         * rather than silently falling through into the unwind that broke us. */
+        if (InterlockedIncrement( &ff_reentry ) > 1)
+            ERR( "[fast-fail] ml604 RE-ENTERED (%ld) — NtTerminateProcess did not take effect\n",
+                 ff_reentry );
+
+        NtTerminateProcess( NtCurrentProcess(), STATUS_STACK_BUFFER_OVERRUN );
+        /* Must never return to the faulting thread: its stack/locks are suspect. */
+        for (;;) NtTerminateThread( GetCurrentThread(), STATUS_STACK_BUFFER_OVERRUN );
+    }
 
     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
         NtContinue( context, FALSE );
@@ -414,6 +638,7 @@ NTSTATUS WINAPI KiRaiseUserExceptionDispatcher(void)
  */
 PVOID WINAPI RtlAddVectoredContinueHandler( ULONG first, PVECTORED_EXCEPTION_HANDLER func )
 {
+    bcd_veh_log_owner( "continue", first, func );   /* madeira-bcd: [veh] add */
     return add_vectored_handler( &vectored_continue_handlers, first, func );
 }
 
@@ -432,6 +657,7 @@ ULONG WINAPI RtlRemoveVectoredContinueHandler( PVOID handler )
  */
 PVOID WINAPI DECLSPEC_HOTPATCH RtlAddVectoredExceptionHandler( ULONG first, PVECTORED_EXCEPTION_HANDLER func )
 {
+    bcd_veh_log_owner( "exception", first, func );   /* madeira-bcd: [veh] add */
     return add_vectored_handler( &vectored_exception_handlers, first, func );
 }
 
@@ -676,6 +902,45 @@ arch_context_parameters[] =
 
 static const ULONG context_ex_size = 0x20; /* XState functions use a 0x20-byte CONTEXT_EX even on 32-bit */
 
+#ifdef __arm64ec__
+/* BCD 2026-12-16. FEX can emulate YMM registers without the host having
+ * an x86 XSAVE area. Describe only its 16 upper lanes. Use the standard
+ * non-compacted layout so the guest and init_xcontext agree. Keep this
+ * private to this PE process and never edit the shared host or i386 view. */
+static XSTATE_CONFIGURATION bcd_avx_config =
+{
+    .EnabledFeatures = 3 | XSTATE_MASK_AVX,
+    .EnabledVolatileFeatures = 3 | XSTATE_MASK_AVX,
+    .Size = sizeof(XSAVE_FORMAT) + sizeof(XSTATE),
+    .AllFeatureSize = sizeof(XSAVE_FORMAT) + sizeof(XSTATE),
+    .Features = {
+        { 0, offsetof(XSAVE_FORMAT, XmmRegisters) },
+        { offsetof(XSAVE_FORMAT, XmmRegisters), sizeof(M128A) * 16 },
+        { sizeof(XSAVE_FORMAT) + sizeof(XSAVE_AREA_HEADER), sizeof(YMMCONTEXT) }
+    },
+    .AllFeatures = { offsetof(XSAVE_FORMAT, XmmRegisters), sizeof(M128A) * 16, sizeof(YMMCONTEXT) }
+};
+C_ASSERT( sizeof(XSTATE) == sizeof(XSAVE_AREA_HEADER) + sizeof(YMMCONTEXT) );
+C_ASSERT( offsetof(XSTATE, YmmContext) == sizeof(XSAVE_AREA_HEADER) );
+static BOOL bcd_use_avx_state;
+
+void bcd_init_avx_state(void)
+{
+    UNICODE_STRING name, value;
+    WCHAR buffer[2];
+
+    /* Process initialization precedes user code. Do not query the
+     * environment, allocate memory or call the emulator on a fault. */
+    if (user_shared_data->XState.EnabledFeatures) return;
+    RtlInitUnicodeString( &name, L"MADEIRA_WINE12_AVX_STATE" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    bcd_use_avx_state = (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+                         value.Length == sizeof(WCHAR) && buffer[0] == '1');
+}
+#endif
+
 static const struct context_parameters *context_get_parameters( ULONG context_flags, const XSTATE_CONFIGURATION **xstate_config )
 {
     unsigned int i;
@@ -687,6 +952,9 @@ static const struct context_parameters *context_get_parameters( ULONG context_fl
             const struct context_parameters *p = &arch_context_parameters[i];
             if (context_flags & ~p->supported_flags) return NULL;
             if (p->arch_flag == CONTEXT_ARM64) *xstate_config = &user_shared_data->XStateArm64;
+#ifdef __arm64ec__
+            else if (p->arch_flag == CONTEXT_AMD64 && bcd_use_avx_state) *xstate_config = &bcd_avx_config;
+#endif
             else *xstate_config = &user_shared_data->XState;
             return p;
         }
@@ -696,7 +964,9 @@ static const struct context_parameters *context_get_parameters( ULONG context_fl
 
 static XSTATE_CONFIGURATION *get_xstate_config(void)
 {
-#if defined(__aarch64__)
+#if defined(__arm64ec__)
+    return bcd_use_avx_state ? &bcd_avx_config : &user_shared_data->XState;
+#elif defined(__aarch64__)
     return &user_shared_data->XStateArm64;
 #elif defined(__arm__)
     static XSTATE_CONFIGURATION empty_config;

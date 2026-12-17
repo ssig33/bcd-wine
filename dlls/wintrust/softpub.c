@@ -366,6 +366,13 @@ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
 
     err = (hash_size == indirect->Digest.cbData &&
            !memcmp(hash_data, indirect->Digest.pbData, hash_size)) ? S_OK : TRUST_E_BAD_DIGEST;
+    if (err)
+    {
+        static LONG told;   /* madeira-bcd: [wintrust] */
+        if (InterlockedIncrement(&told) <= 8)
+            ERR("[wintrust] madeira-bcd: image digest differs from the catalog's (%08lx): computed %lu bytes, catalog %lu bytes\n", err,
+                (DWORD)hash_size, (DWORD)indirect->Digest.cbData);
+    }
     data->psPfns->pfnFree(hash_data);
 
 done:
@@ -1041,6 +1048,27 @@ static DWORD WINTRUST_TrustStatusToError(DWORD errorStatus)
     return error;
 }
 
+/* madeira-bcd: [wintrust] (tools/patch-wine-wintrust-diag.py, round 660 M072): the elements of a chain whose last element has an error, at most 8 of
+ * a chain and 3 chains a process: the subject of each and its trust status. Log only. */
+static void madeira_wintrust_chain(const CERT_SIMPLE_CHAIN *chain, DWORD error)
+{
+    static LONG told;
+    DWORD i;
+
+    if (!error || InterlockedIncrement(&told) > 3) return;
+    for (i = 0; i < chain->cElement && i < 8; i++)
+    {
+        const CERT_CHAIN_ELEMENT *element = chain->rgpElement[i];
+        char name[96] = "?";
+
+        if (element->pCertContext)
+            CertGetNameStringA(element->pCertContext, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, sizeof(name));
+        ERR("[wintrust] madeira-bcd: chain error %08lx: element %lu of %lu%s: %s, error status %08lx, info status %08lx\n", error,
+            i, chain->cElement, i == chain->cElement - 1 ? " (root)" : "", debugstr_a(name), element->TrustStatus.dwErrorStatus,
+            element->TrustStatus.dwInfoStatus);
+    }
+}
+
 static DWORD WINTRUST_CopyChain(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
 {
     DWORD err, i;
@@ -1071,6 +1099,7 @@ static DWORD WINTRUST_CopyChain(CRYPT_PROVIDER_DATA *data, DWORD signerIdx)
      = WINTRUST_TrustStatusToError(
      simpleChain->rgpElement[simpleChain->cElement - 1]->
      TrustStatus.dwErrorStatus);
+    madeira_wintrust_chain(simpleChain, data->pasSigners[signerIdx].pasCertChain[simpleChain->cElement - 1].dwError);
     return err;
 }
 
@@ -1098,6 +1127,43 @@ static void WINTRUST_CreateChainPolicyCreateInfo(
     else
         info->dwFlags = 0;
     info->pvReserved = NULL;
+}
+
+/* madeira-bcd: code-signing root pin (tools/patch-wine-wintrust-root-pin.py, round 707 M3 S18): env.MADEIRA_CODESIGN_ROOTS = 1 (a game's own line, default
+ * off) trusts the code-signing root Windows trusts and BCD's web root list lacks, VeriSign Class 3 Public Primary Certification Authority - G5,
+ * pinned by its SHA-256, for this signer's chain only: the root store is not touched, so TLS never sees it. */
+static const BYTE madeira_codesign_pin[32] = { 0x9a, 0xcf, 0xab, 0x7e, 0x43, 0xc8, 0xd8, 0x80, 0xd0, 0x6b, 0x26, 0x2a, 0x94, 0xde, 0xee, 0xe4, 0xb4, 0x65, 0x99, 0x89, 0xc3, 0xd0, 0xca, 0xf1, 0x9b, 0xaf, 0x64, 0x05, 0xe4, 0x1a, 0xb7, 0xdf };
+
+static void madeira_codesign_root_pin(PCCERT_CHAIN_CONTEXT chain)
+{
+    static int on = -1;
+    static LONG told;
+    PCERT_SIMPLE_CHAIN simple;
+    PCERT_CHAIN_ELEMENT root;
+    BYTE hash[32];
+    DWORD size = sizeof(hash);
+
+    if (on < 0)
+    {
+        WCHAR value[4];
+        DWORD n = GetEnvironmentVariableW(L"MADEIRA_CODESIGN_ROOTS", value, ARRAY_SIZE(value));
+        on = n == 1 && value[0] == '1';
+    }
+    if (!on || !chain || chain->cChain < 1 || !chain->rgpChain[0]->cElement) return;
+    simple = chain->rgpChain[0];
+    root = simple->rgpElement[simple->cElement - 1];
+    if (root->TrustStatus.dwErrorStatus != CERT_TRUST_IS_UNTRUSTED_ROOT || !(root->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED)
+        || !root->pCertContext)
+        return;   /* a trusted root, or a root with another fault: as it was */
+    if (!CryptHashCertificate2(L"SHA256", 0, NULL, root->pCertContext->pbCertEncoded, root->pCertContext->cbCertEncoded, hash, &size)
+        || size != sizeof(hash) || memcmp(hash, madeira_codesign_pin, sizeof(hash)))
+        return;
+    root->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
+    simple->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
+    ((CERT_CHAIN_CONTEXT *)chain)->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
+    if (InterlockedIncrement(&told) <= 3)
+        ERR("[wintrust] madeira-bcd: code-signing root pin: the signature's root VeriSign Class 3 Public Primary Certification Authority - G5 is trusted "
+            "for this code signature (env.MADEIRA_CODESIGN_ROOTS=1)\n");
 }
 
 static DWORD WINTRUST_CreateChainForSigner(CRYPT_PROVIDER_DATA *data,
@@ -1138,6 +1204,7 @@ static DWORD WINTRUST_CreateChainForSigner(CRYPT_PROVIDER_DATA *data,
              &data->pasSigners[signer].pChainContext);
             if (ret)
             {
+                madeira_codesign_root_pin(data->pasSigners[signer].pChainContext);   /* madeira-bcd: code-signing root pin */
                 if (data->pasSigners[signer].pChainContext->cChain != 1)
                 {
                     FIXME("unimplemented for more than 1 simple chain\n");

@@ -411,21 +411,46 @@ RPC_STATUS RpcAssoc_GetClientConnection(RpcAssoc *assoc,
     if (status != RPC_S_OK)
         return status;
 
+    /* madeira-bcd: rpc-assoc-rebind (build 1006, Mafia II CEG BQZ7HY/CMAKBY/WENFE9): do not bind
+     * NewConnection->assoc until connection_cnt is incremented, and retry once with
+     * assoc_group_id = 0 if a restarted server rejects a stale assoc_group_id (1727). */
+    for (;;)
+    {
+        BOOL stale_retry = FALSE;
+
+        status = RPCRT4_OpenClientConnection(NewConnection);
+        if (status != RPC_S_OK)
+        {
+            RPCRT4_ReleaseConnection(NewConnection);
+            return status;
+        }
+
+        status = RpcAssoc_BindConnection(assoc, NewConnection, InterfaceId, TransferSyntax);
+        if (status == RPC_S_OK)
+            break;
+
+        EnterCriticalSection(&assoc->cs);
+        if (status == RPC_S_CALL_FAILED_DNE && assoc->assoc_group_id != 0)
+        {
+            assoc->assoc_group_id = 0;
+            stale_retry = TRUE;
+        }
+        LeaveCriticalSection(&assoc->cs);
+
+        RPCRT4_ReleaseConnection(NewConnection);
+        if (!stale_retry)
+            return status;
+
+        TRACE("retrying bind for assoc %p with cleared assoc_group_id\n", assoc);
+        status = RPCRT4_CreateConnection(&NewConnection, FALSE,
+            assoc->Protseq, assoc->NetworkAddr,
+            assoc->Endpoint, assoc->NetworkOptions,
+            AuthInfo, QOS, CookieAuth);
+        if (status != RPC_S_OK)
+            return status;
+    }
+
     NewConnection->assoc = assoc;
-    status = RPCRT4_OpenClientConnection(NewConnection);
-    if (status != RPC_S_OK)
-    {
-        RPCRT4_ReleaseConnection(NewConnection);
-        return status;
-    }
-
-    status = RpcAssoc_BindConnection(assoc, NewConnection, InterfaceId, TransferSyntax);
-    if (status != RPC_S_OK)
-    {
-        RPCRT4_ReleaseConnection(NewConnection);
-        return status;
-    }
-
     InterlockedIncrement(&assoc->connection_cnt);
 
     TRACE("return new connection %p for association %p\n", *Connection, assoc);

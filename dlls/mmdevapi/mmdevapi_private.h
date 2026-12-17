@@ -15,6 +15,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Modified by BCD on 2026-12-16 for the iOS audio driver. LGPL-2.1-or-later. */
 
 #include <assert.h>
 
@@ -25,7 +26,14 @@
 #include <wine/list.h>
 #include <wine/unixlib.h>
 
+/* BCD's iOS PE client owns the timer thread. Keep the Unix drivers' ABI separate. */
+#define BCD_IOS_AUDIO_PE
 #include "unixlib.h"
+#undef BCD_IOS_AUDIO_PE
+
+C_ASSERT(get_endpoint_ids == 3 && release_stream == 5 && timer_loop == 9);
+C_ASSERT(get_render_buffer == 10 && funcs_count == 37);
+C_ASSERT(offsetof(struct release_stream_params, result) == 8 + sizeof(HANDLE));
 
 struct audio_session {
     GUID guid;
@@ -74,6 +82,7 @@ struct audio_client {
     float *vols;
     UINT32 channel_count;
     stream_handle stream;
+    HANDLE timer_thread;
 
     struct audio_session *session;
     struct audio_session_wrapper *session_wrapper;

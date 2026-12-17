@@ -666,6 +666,7 @@ LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
     static const GUID cert_action_verify = CERT_CERTIFICATE_ACTION_VERIFY;
     LONG err = ERROR_SUCCESS;
     WINTRUST_DATA *actionData = ActionData;
+    const WCHAR *madeira_file = NULL;   /* madeira-bcd: [wintrust] (tools/patch-wine-wintrust-diag.py) */
 
     TRACE("(%p, %s, %p)\n", hwnd, debugstr_guid(ActionID), ActionData);
     dump_wintrust_data(ActionData);
@@ -693,6 +694,9 @@ LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
             TRACE("no dwStateAction, assuming WTD_STATEACTION_IGNORE\n");
             stateAction = WTD_STATEACTION_IGNORE;
         }
+        if (WVT_ISINSTRUCT(WINTRUST_DATA, actionData->cbStruct, pFile) && actionData->dwUnionChoice == WTD_CHOICE_FILE &&
+            actionData->pFile && WVT_ISINSTRUCT(WINTRUST_FILE_INFO, actionData->pFile->cbStruct, pcwszFilePath))
+            madeira_file = actionData->pFile->pcwszFilePath;   /* madeira-bcd: [wintrust] */
         switch (stateAction)
         {
         case WTD_STATEACTION_IGNORE:
@@ -709,6 +713,13 @@ LONG WINAPI WinVerifyTrust( HWND hwnd, GUID *ActionID, LPVOID ActionData )
         }
     }
 
+    if (err)
+    {
+        static LONG told;   /* madeira-bcd: [wintrust] */
+        if (InterlockedIncrement(&told) <= 8)
+            ERR("[wintrust] madeira-bcd: WinVerifyTrust(%s) = %08lx (file %s)\n", debugstr_guid(ActionID), err,
+                madeira_file ? debugstr_w(madeira_file) : "none");
+    }
     if (err) SetLastError(err);
     TRACE("returning %08lx\n", err);
     return err;

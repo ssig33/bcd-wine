@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for the Wine 12 RC2 compiler. */
 /*
  * Copyright 2021 Nikolay Sivov for CodeWeavers
  *
@@ -92,6 +93,8 @@ HRESULT WINAPI D3DX10CreateEffectFromMemory(const void *data, SIZE_T datasize, c
         UINT shader_flags, UINT effect_flags, ID3D10Device *device, ID3D10EffectPool *effect_pool,
         ID3DX10ThreadPump *pump, ID3D10Effect **effect, ID3D10Blob **errors, HRESULT *hresult)
 {
+    HRESULT hr;
+
     TRACE("data %p, datasize %Iu, filename %s, defines %p, include %p, profile %s, shader_flags %#x,"
             "effect_flags %#x, device %p, effect_pool %p, pump %p, effect %p, errors %p, hresult %p.\n",
             data, datasize, debugstr_a(filename), defines, include, debugstr_a(profile),
@@ -103,8 +106,12 @@ HRESULT WINAPI D3DX10CreateEffectFromMemory(const void *data, SIZE_T datasize, c
     if (!include)
         include = D3D_COMPILE_STANDARD_FILE_INCLUDE;
 
-    return create_effect(data, datasize, filename, defines, include, profile,
+    hr = create_effect(data, datasize, filename, defines, include, profile,
             shader_flags, effect_flags, device, effect_pool, effect, errors);
+    /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX10CreateEffectFromFileW(const WCHAR *filename, const D3D10_SHADER_MACRO *defines,
@@ -140,6 +147,9 @@ HRESULT WINAPI D3DX10CreateEffectFromFileW(const WCHAR *filename, const D3D10_SH
         hr = create_effect(buffer, size, filename_a, defines, include, profile,
                 shader_flags, effect_flags, device, effect_pool, effect, errors);
         free(buffer);
+        /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+        if (hresult)
+            *hresult = hr;
     }
 
     return hr;
@@ -194,8 +204,12 @@ HRESULT WINAPI D3DX10CreateEffectFromResourceA(HMODULE module, const char *resou
     if (FAILED(hr))
         return hr;
 
-    return create_effect(data, size, filename, defines, include, profile,
+    hr = create_effect(data, size, filename, defines, include, profile,
             shader_flags, effect_flags, device, effect_pool, effect, errors);
+    /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX10CreateEffectFromResourceW(HMODULE module, const WCHAR *resource_name,
@@ -231,6 +245,9 @@ HRESULT WINAPI D3DX10CreateEffectFromResourceW(HMODULE module, const WCHAR *reso
     hr = create_effect(data, size, filename, defines, include, profile,
             shader_flags, effect_flags, device, effect_pool, effect, errors);
     free(filename);
+    /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+    if (hresult)
+        *hresult = hr;
     return hr;
 }
 
@@ -269,6 +286,8 @@ HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const
         const char *target, UINT sflags, UINT eflags, ID3DX10ThreadPump *pump, ID3D10Blob **shader,
         ID3D10Blob **error_messages, HRESULT *hresult)
 {
+    HRESULT hr;
+
     TRACE("data %s, data_size %Iu, filename %s, defines %p, include %p, entry_point %s, target %s, "
             "sflags %#x, eflags %#x, pump %p, shader %p, error_messages %p, hresult %p.\n",
             debugstr_an(data, data_size), data_size, debugstr_a(filename), defines, include,
@@ -279,12 +298,16 @@ HRESULT WINAPI D3DX10CompileFromMemory(const char *data, SIZE_T data_size, const
         FIXME("Unimplemented ID3DX10ThreadPump handling.\n");
 
 #if D3DX10_SDK_VERSION < 40
-    return D3DCompileFromMemory(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+    hr = D3DCompileFromMemory(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
             entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
 #else
-    return D3DCompile(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
+    hr = D3DCompile(data, data_size, NULL, (D3D_SHADER_MACRO *)defines, (ID3DInclude *)include,
             entry_point, target, sflags, eflags, (ID3DBlob **)shader, (ID3DBlob **)error_messages);
 #endif
+    /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 #endif

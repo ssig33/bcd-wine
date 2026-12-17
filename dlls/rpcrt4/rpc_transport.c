@@ -397,6 +397,13 @@ static int rpcrt4_conn_np_read(RpcConnection *conn, void *buffer, unsigned int c
         status = connection->io_status.Status;
     }
     release_np_event(connection, event);
+    if (status && status != STATUS_BUFFER_OVERFLOW)
+    {
+        static LONG told;   /* madeira-bcd: [rpc-np] (tools/patch-wine-rpc-np-diag.py) */
+        if (InterlockedIncrement(&told) <= 16)
+            ERR("[rpc-np] read failed: status %#lx, %u bytes asked, read_closed %d, io %#lx/%Iu\n", (long)status,
+                count, (int)connection->read_closed, (long)connection->io_status.Status, connection->io_status.Information);
+    }
     return status && status != STATUS_BUFFER_OVERFLOW ? -1 : connection->io_status.Information;
 }
 

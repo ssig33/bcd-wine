@@ -436,7 +436,15 @@ unsigned int alloc_ptid( void *ptr )
         index = used_ptid_entries + PTID_OFFSET;
         entry = &ptid_entries[used_ptid_entries++];
     }
-    else if (next_free_ptid && num_free_ptids >= 256)
+    /* iOS-Madeira ml400 (task #60/#66): NEVER reuse ptids.  Crash-roulette
+     * leaves dead threads on threadpool/wait-address lists in other
+     * pseudo-processes; when the dead tid is reused, those stale lists
+     * alert/act on an innocent new thread (ml400: instant-ALERTED storm on
+     * webhelper's chrome_ipc thread) while the pounder's own work is never
+     * picked up (silent forever-sleeps).  Monotonic ids kill the whole
+     * confusion class for 16 bytes/thread; the freed-entry list is left
+     * unused by design. */
+    else if (0 && next_free_ptid && num_free_ptids >= 256)
     {
         index = next_free_ptid;
         entry = &ptid_entries[index - PTID_OFFSET];
@@ -822,7 +830,14 @@ static void process_poll_event( struct fd *fd, int event )
     struct process *process = get_fd_user( fd );
     assert( process->obj.ops == &process_ops );
 
-    if (event & (POLLERR | POLLHUP)) kill_process( process, !process->is_terminating );
+    if (event & (POLLERR | POLLHUP))
+    {
+#ifdef WINE_IOS
+        fprintf( stderr, "[srv-kill] process_poll_event pid=%04x event=0x%x msg_unixfd=%d rev=ml586\n",
+                 process->id, event, get_unix_fd( fd ) );
+#endif
+        kill_process( process, !process->is_terminating );
+    }
     else if (event & POLLIN) receive_fd( process );
 }
 
@@ -1023,6 +1038,19 @@ void resume_process( struct process *process )
 /* kill a process on the spot */
 void kill_process( struct process *process, int violent_death )
 {
+#ifdef WINE_IOS
+    /* ml586: name every thread this kill will take down */
+    {
+        struct thread *fdt_t;
+        char fdt_buf[256];
+        int fdt_off = 0;
+        LIST_FOR_EACH_ENTRY( fdt_t, &process->thread_list, struct thread, proc_entry )
+            if (fdt_off < (int)sizeof(fdt_buf) - 8)
+                fdt_off += snprintf( fdt_buf + fdt_off, sizeof(fdt_buf) - fdt_off, " %04x", fdt_t->id );
+        fprintf( stderr, "[srv-kill] kill_process pid=%04x violent=%d threads:%s rev=ml586\n",
+                 process->id, violent_death, fdt_off ? fdt_buf : " none" );
+    }
+#endif
     if (!violent_death && process->msg_fd)  /* normal termination on pipe close */
     {
         release_object( process->msg_fd );
@@ -1342,6 +1370,17 @@ DECL_HANDLER(new_process)
     reply->info = alloc_handle( current->process, info, SYNCHRONIZE, 0 );
     reply->pid = get_process_id( process );
     reply->handle = alloc_handle_no_access_check( current->process, process, req->access, params.attr );
+#ifdef WINE_IOS
+    {   /* madeira-bcd srv-proc-log-v1 (round 624): every new process, 64 lines at most, for the refusal above */
+        static unsigned int srv_proc_new;
+        if (srv_proc_new < 64)
+        {
+            srv_proc_new++;
+            fprintf( stderr, "[srv-proc] new pid=%04x parent=%04x flags=0x%x rev=r624\n", reply->pid, get_process_id( parent ),
+                     (unsigned int)req->flags );
+        }
+    }
+#endif
 
  done:
     if (process) release_object( process );
@@ -1426,6 +1465,17 @@ DECL_HANDLER(init_process_done)
 
     if (is_process_init_done(process))
     {
+#ifdef WINE_IOS
+        {   /* madeira-bcd srv-proc-log-v1 (round 624; MGS Ground Zeroes HMAHPP, PFDA0D): the refusal named, 64 lines at most */
+            static unsigned int srv_proc_refused;
+            if (srv_proc_refused < 64)
+            {
+                srv_proc_refused++;
+                fprintf( stderr, "[srv-proc] init_process_done pid=%04x REFUSED: its start was already done (startup_state=%d peb=%lx) rev=r624\n",
+                         process->id, (int)process->startup_state, (unsigned long)process->peb );
+            }
+        }
+#endif
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
@@ -1443,6 +1493,19 @@ DECL_HANDLER(init_process_done)
         process->idle_event = create_event( NULL, empty_str, 0, 1, 0, NULL );
     if (process->debug_obj) set_process_debug_flag( process, 1 );
     reply->suspend = (current->suspend || process->suspend);
+#ifdef WINE_IOS
+    /* The first thread starts through here, not init_thread, and the iOS client
+     * never parks it (server_init_process_done always runs it), so it never
+     * posts a start context whatever this reply says.  Clear its start wait
+     * (only ever set for WoW64 processes), and make a context an earlier reader
+     * left PENDING refreshable (thread.c). */
+    if (current->ios_start_pending)
+    {
+        extern void ios_start_wait_cleared( struct thread *thread );
+        current->ios_start_pending = 0;
+        ios_start_wait_cleared( current );
+    }
+#endif
 }
 
 /* open a handle to a process */

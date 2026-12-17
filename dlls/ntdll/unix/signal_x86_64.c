@@ -35,9 +35,6 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#ifdef HAVE_LINK_H
-# include <link.h>
-#endif
 #ifdef HAVE_MACHINE_SYSARCH_H
 # include <machine/sysarch.h>
 #endif
@@ -46,9 +43,6 @@
 #endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
-#endif
-#ifdef HAVE_SYS_PRCTL_H
-# include <sys/prctl.h>
 #endif
 #ifdef HAVE_SYSCALL_H
 # include <syscall.h>
@@ -62,6 +56,10 @@
 #endif
 #ifdef HAVE_SYS_UCONTEXT_H
 # include <sys/ucontext.h>
+#endif
+#ifdef HAVE_LIBUNWIND
+# define UNW_LOCAL_ONLY
+# include <libunwind.h>
 #endif
 #ifdef __APPLE__
 # include <mach/mach.h>
@@ -164,12 +162,6 @@ __ASM_GLOBAL_FUNC( modify_ldt,
                    "popq %rbx\n\t"
                    "ret" );
 
-#ifndef PR_SET_SYSCALL_USER_DISPATCH
-#define PR_SET_SYSCALL_USER_DISPATCH 59
-#define PR_SYS_DISPATCH_OFF          0
-#define PR_SYS_DISPATCH_ON           1
-#endif
-
 #ifndef FP_XSTATE_MAGIC1
 #define FP_XSTATE_MAGIC1 0x46505853
 #endif
@@ -203,7 +195,6 @@ __ASM_GLOBAL_FUNC( modify_ldt,
 
 #elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__)
 
-#include <machine/segments.h>
 #include <machine/trap.h>
 
 #define RAX_sig(context)     ((context)->uc_mcontext.mc_rax)
@@ -270,6 +261,46 @@ __ASM_GLOBAL_FUNC( modify_ldt,
 
 #include <i386/user_ldt.h>
 
+/* The 'full' structs were added in the macOS 10.14.6 SDK/Xcode 10.3. */
+#ifndef _STRUCT_X86_THREAD_FULL_STATE64
+#define _STRUCT_X86_THREAD_FULL_STATE64 struct __darwin_x86_thread_full_state64
+_STRUCT_X86_THREAD_FULL_STATE64
+{
+        _STRUCT_X86_THREAD_STATE64      __ss64;
+        __uint64_t                      __ds;
+        __uint64_t                      __es;
+        __uint64_t                      __ss;
+        __uint64_t                      __gsbase;
+};
+#endif
+
+#ifndef _STRUCT_MCONTEXT64_FULL
+#define _STRUCT_MCONTEXT64_FULL      struct __darwin_mcontext64_full
+_STRUCT_MCONTEXT64_FULL
+{
+        _STRUCT_X86_EXCEPTION_STATE64   __es;
+        _STRUCT_X86_THREAD_FULL_STATE64 __ss;
+        _STRUCT_X86_FLOAT_STATE64       __fs;
+};
+#endif
+
+#ifndef _STRUCT_MCONTEXT_AVX64_FULL
+#define _STRUCT_MCONTEXT_AVX64_FULL  struct __darwin_mcontext_avx64_full
+_STRUCT_MCONTEXT_AVX64_FULL
+{
+        _STRUCT_X86_EXCEPTION_STATE64   __es;
+        _STRUCT_X86_THREAD_FULL_STATE64 __ss;
+        _STRUCT_X86_AVX_STATE64         __fs;
+};
+#endif
+
+/* AVX512 structs were added in the macOS 10.13 SDK/Xcode 9. */
+#ifdef _STRUCT_MCONTEXT_AVX512_64_FULL
+#define SIZEOF_STRUCT_MCONTEXT_AVX512_64_FULL sizeof(_STRUCT_MCONTEXT_AVX512_64_FULL)
+#else
+#define SIZEOF_STRUCT_MCONTEXT_AVX512_64_FULL 2664
+#endif
+
 #define RAX_sig(context)     ((context)->uc_mcontext->__ss.__rax)
 #define RBX_sig(context)     ((context)->uc_mcontext->__ss.__rbx)
 #define RCX_sig(context)     ((context)->uc_mcontext->__ss.__rcx)
@@ -303,7 +334,7 @@ static inline void *FPU_sig( const ucontext_t *context )
 {
     if (context->uc_mcsize == sizeof(_STRUCT_MCONTEXT64_FULL) ||
         context->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX64_FULL) ||
-        context->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64_FULL))
+        context->uc_mcsize == SIZEOF_STRUCT_MCONTEXT_AVX512_64_FULL)
     {
         return &((_STRUCT_MCONTEXT64_FULL *)context->uc_mcontext)->__fs.__fpu_fcw;
     }
@@ -314,7 +345,7 @@ static inline const WORD *SS_sig_ptr( const ucontext_t *context )
 {
     if (context->uc_mcsize == sizeof(_STRUCT_MCONTEXT64_FULL) ||
         context->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX64_FULL) ||
-        context->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64_FULL))
+        context->uc_mcsize == SIZEOF_STRUCT_MCONTEXT_AVX512_64_FULL)
     {
         return (WORD *)&((_STRUCT_MCONTEXT64_FULL *)context->uc_mcontext)->__ss.__ss;
     }
@@ -475,34 +506,32 @@ struct amd64_thread_data
     void                **instrumentation_callback; /* 0330 */
     DWORD                 fs;            /* 0338 WOW TEB selector */
     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
-    char                  syscall_dispatch; /* 0340 */
 };
 
-C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, pthread_teb ) == 0x320 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, frame_size ) == 0x328 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, instrumentation_callback ) == 0x330 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
-C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, syscall_dispatch ) == 0x340 );
 
-static inline struct amd64_thread_data *amd64_thread_data( struct thread_data *data )
+static inline struct amd64_thread_data *amd64_thread_data(void)
 {
-    if (!data->teb) return NULL;
-    return (struct amd64_thread_data *)get_teb_data( data )->cpu_data;
+    return (struct amd64_thread_data *)ntdll_get_thread_data()->cpu_data;
 }
 
 static unsigned int frame_size;
 static unsigned int xstate_size = sizeof(XSAVE_AREA_HEADER);
 static UINT64 xstate_extended_features;
-static LONG syscall_dispatch_enabled = TRUE;
 
-static inline struct thread_data *get_current_thread_data(void)
+#if defined(__linux__) || defined(__APPLE__)
+static inline TEB *get_current_teb(void)
 {
     unsigned long rsp;
     __asm__( "movq %%rsp,%0" : "=r" (rsp) );
-    return (struct thread_data *)(rsp & ~signal_stack_mask);
+    return (TEB *)(rsp & ~signal_stack_mask);
 }
+#endif
 
 extern void __wine_syscall_dispatcher_instrumentation(void);
 static void *instrumentation_callback;
@@ -678,6 +707,137 @@ static NTSTATUS dwarf_virtual_unwind( ULONG64 ip, ULONG64 *frame,CONTEXT *contex
 }
 
 
+#ifdef HAVE_LIBUNWIND
+/***********************************************************************
+ *           libunwind_virtual_unwind
+ *
+ * Equivalent of RtlVirtualUnwind for builtin modules.
+ */
+static NTSTATUS libunwind_virtual_unwind( ULONG64 ip, ULONG64 *frame, CONTEXT *context,
+                                          PEXCEPTION_ROUTINE *handler, void **handler_data )
+{
+    unw_context_t unw_context;
+    unw_cursor_t cursor;
+    unw_proc_info_t info;
+    int rc;
+
+#ifdef __APPLE__
+    rc = unw_getcontext( &unw_context );
+    if (rc == UNW_ESUCCESS)
+        rc = unw_init_local( &cursor, &unw_context );
+    if (rc == UNW_ESUCCESS)
+    {
+        unw_set_reg( &cursor, UNW_REG_IP,     context->Rip );
+        unw_set_reg( &cursor, UNW_REG_SP,     context->Rsp );
+        unw_set_reg( &cursor, UNW_X86_64_RAX, context->Rax );
+        unw_set_reg( &cursor, UNW_X86_64_RDX, context->Rdx );
+        unw_set_reg( &cursor, UNW_X86_64_RCX, context->Rcx );
+        unw_set_reg( &cursor, UNW_X86_64_RBX, context->Rbx );
+        unw_set_reg( &cursor, UNW_X86_64_RSI, context->Rsi );
+        unw_set_reg( &cursor, UNW_X86_64_RDI, context->Rdi );
+        unw_set_reg( &cursor, UNW_X86_64_RBP, context->Rbp );
+        unw_set_reg( &cursor, UNW_X86_64_R8,  context->R8 );
+        unw_set_reg( &cursor, UNW_X86_64_R9,  context->R9 );
+        unw_set_reg( &cursor, UNW_X86_64_R10, context->R10 );
+        unw_set_reg( &cursor, UNW_X86_64_R11, context->R11 );
+        unw_set_reg( &cursor, UNW_X86_64_R12, context->R12 );
+        unw_set_reg( &cursor, UNW_X86_64_R13, context->R13 );
+        unw_set_reg( &cursor, UNW_X86_64_R14, context->R14 );
+        unw_set_reg( &cursor, UNW_X86_64_R15, context->R15 );
+    }
+#else
+    RAX_sig(&unw_context) = context->Rax;
+    RCX_sig(&unw_context) = context->Rcx;
+    RDX_sig(&unw_context) = context->Rdx;
+    RBX_sig(&unw_context) = context->Rbx;
+    RSP_sig(&unw_context) = context->Rsp;
+    RBP_sig(&unw_context) = context->Rbp;
+    RSI_sig(&unw_context) = context->Rsi;
+    RDI_sig(&unw_context) = context->Rdi;
+    R8_sig(&unw_context)  = context->R8;
+    R9_sig(&unw_context)  = context->R9;
+    R10_sig(&unw_context) = context->R10;
+    R11_sig(&unw_context) = context->R11;
+    R12_sig(&unw_context) = context->R12;
+    R13_sig(&unw_context) = context->R13;
+    R14_sig(&unw_context) = context->R14;
+    R15_sig(&unw_context) = context->R15;
+    RIP_sig(&unw_context) = context->Rip;
+    CS_sig(&unw_context)  = context->SegCs;
+    FS_sig(&unw_context)  = context->SegFs;
+    GS_sig(&unw_context)  = context->SegGs;
+    EFL_sig(&unw_context) = context->EFlags;
+    rc = unw_init_local( &cursor, &unw_context );
+#endif
+    if (rc != UNW_ESUCCESS)
+    {
+        WARN( "setup failed: %d\n", rc );
+        return STATUS_INVALID_DISPOSITION;
+    }
+
+    *handler = NULL;
+    *frame = context->Rsp;
+
+    rc = unw_get_proc_info(&cursor, &info);
+    if (UNW_ENOINFO < 0) rc = -rc;  /* LLVM libunwind has negative error codes */
+    if (rc != UNW_ESUCCESS && rc != -UNW_ENOINFO)
+    {
+        WARN( "failed to get info: %d\n", rc );
+        return STATUS_INVALID_DISPOSITION;
+    }
+    if (rc == -UNW_ENOINFO || ip < info.start_ip || ip > info.end_ip || info.end_ip == info.start_ip + 1)
+        return STATUS_UNSUCCESSFUL;
+
+    TRACE( "ip %#lx function %#lx-%#lx personality %#lx lsda %#lx fde %#lx\n",
+           ip, (unsigned long)info.start_ip, (unsigned long)info.end_ip, (unsigned long)info.handler,
+           (unsigned long)info.lsda, (unsigned long)info.unwind_info );
+
+    if (!(rc = unw_step( &cursor )))
+    {
+        WARN( "last frame\n" );
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (rc < 0)
+    {
+        WARN( "failed to unwind: %d\n", rc );
+        return STATUS_INVALID_DISPOSITION;
+    }
+
+    unw_get_reg( &cursor, UNW_REG_IP,     (unw_word_t *)&context->Rip );
+    unw_get_reg( &cursor, UNW_REG_SP,     (unw_word_t *)&context->Rsp );
+    unw_get_reg( &cursor, UNW_X86_64_RAX, (unw_word_t *)&context->Rax );
+    unw_get_reg( &cursor, UNW_X86_64_RDX, (unw_word_t *)&context->Rdx );
+    unw_get_reg( &cursor, UNW_X86_64_RCX, (unw_word_t *)&context->Rcx );
+    unw_get_reg( &cursor, UNW_X86_64_RBX, (unw_word_t *)&context->Rbx );
+    unw_get_reg( &cursor, UNW_X86_64_RSI, (unw_word_t *)&context->Rsi );
+    unw_get_reg( &cursor, UNW_X86_64_RDI, (unw_word_t *)&context->Rdi );
+    unw_get_reg( &cursor, UNW_X86_64_RBP, (unw_word_t *)&context->Rbp );
+    unw_get_reg( &cursor, UNW_X86_64_R8,  (unw_word_t *)&context->R8 );
+    unw_get_reg( &cursor, UNW_X86_64_R9,  (unw_word_t *)&context->R9 );
+    unw_get_reg( &cursor, UNW_X86_64_R10, (unw_word_t *)&context->R10 );
+    unw_get_reg( &cursor, UNW_X86_64_R11, (unw_word_t *)&context->R11 );
+    unw_get_reg( &cursor, UNW_X86_64_R12, (unw_word_t *)&context->R12 );
+    unw_get_reg( &cursor, UNW_X86_64_R13, (unw_word_t *)&context->R13 );
+    unw_get_reg( &cursor, UNW_X86_64_R14, (unw_word_t *)&context->R14 );
+    unw_get_reg( &cursor, UNW_X86_64_R15, (unw_word_t *)&context->R15 );
+    *handler = (void*)info.handler;
+    *handler_data = (void*)info.lsda;
+
+    TRACE( "next function rip=%016lx\n", context->Rip );
+    TRACE( "  rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx\n",
+           context->Rax, context->Rbx, context->Rcx, context->Rdx );
+    TRACE( "  rsi=%016lx rdi=%016lx rbp=%016lx rsp=%016lx\n",
+           context->Rsi, context->Rdi, context->Rbp, context->Rsp );
+    TRACE( "   r8=%016lx  r9=%016lx r10=%016lx r11=%016lx\n",
+           context->R8, context->R9, context->R10, context->R11 );
+    TRACE( "  r12=%016lx r13=%016lx r14=%016lx r15=%016lx\n",
+           context->R12, context->R13, context->R14, context->R15 );
+
+    return STATUS_SUCCESS;
+}
+#endif
+
+
 /***********************************************************************
  *           unwind_builtin_dll
  */
@@ -692,6 +852,10 @@ NTSTATUS unwind_builtin_dll( void *args )
     if (fde)
         return dwarf_virtual_unwind( context->Rip, &dispatch->EstablisherFrame, context, fde,
                                      &bases, &dispatch->LanguageHandler, &dispatch->HandlerData );
+#ifdef HAVE_LIBUNWIND
+    return libunwind_virtual_unwind( context->Rip, &dispatch->EstablisherFrame, context,
+                                     &dispatch->LanguageHandler, &dispatch->HandlerData );
+#endif
     return STATUS_UNSUCCESSFUL;
 }
 
@@ -740,52 +904,48 @@ __ASM_GLOBAL_FUNC( clear_alignment_flag,
 /***********************************************************************
  *           init_handler
  */
-static inline struct thread_data *init_handler( void *sigcontext )
+static inline ucontext_t *init_handler( void *sigcontext )
 {
-    struct thread_data *data = get_current_thread_data();
-    struct amd64_thread_data *amd64_data;
-
     clear_alignment_flag();
-    if (!(amd64_data = amd64_thread_data( data ))) return data;
-
 #ifdef __linux__
-    amd64_data->syscall_dispatch = 0; /* SYSCALL_DISPATCH_FILTER_ALLOW */
-    if (fs32_sel) arch_prctl( ARCH_SET_FS, amd64_data->pthread_teb );
+    if (fs32_sel)
+    {
+        struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&get_current_teb()->GdiTebBatch;
+        arch_prctl( ARCH_SET_FS, ((struct amd64_thread_data *)thread_data->cpu_data)->pthread_teb );
+    }
 #elif defined __APPLE__
-    _thread_set_tsd_base( (uint64_t)amd64_data->pthread_teb );
+    {
+        struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&get_current_teb()->GdiTebBatch;
+        _thread_set_tsd_base( (uint64_t)((struct amd64_thread_data *)thread_data->cpu_data)->pthread_teb );
 
-    /* When in a syscall, CS will be the kernel's selector (0x07, SYSCALL_CS in xnu source)
-     * instead of the user selector (cs64_sel: 0x2b, USER64_CS).
-     * Fix up sigcontext so later code can compare it to cs64_sel.
-     *
-     * Only applies on Intel, not under Rosetta.
-     */
-    if (CS_sig((ucontext_t *)sigcontext) == 0x07 /* SYSCALL_CS */)
-        CS_sig((ucontext_t *)sigcontext) = cs64_sel;
+        /* When in a syscall, CS will be the kernel's selector (0x07, SYSCALL_CS in xnu source)
+         * instead of the user selector (cs64_sel: 0x2b, USER64_CS).
+         * Fix up sigcontext so later code can compare it to cs64_sel.
+         *
+         * Only applies on Intel, not under Rosetta.
+         */
+        if (CS_sig((ucontext_t *)sigcontext) == 0x07 /* SYSCALL_CS */)
+            CS_sig((ucontext_t *)sigcontext) = cs64_sel;
+    }
 #endif
-    return data;
+    return sigcontext;
 }
 
 
 /***********************************************************************
  *           leave_handler
  */
-static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
+static inline void leave_handler( ucontext_t *sigcontext )
 {
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
-
-    if (!amd64_data) return;
 #ifdef __linux__
-    if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
-        !is_inside_syscall( data, RSP_sig(sigcontext) ))
-    {
-        amd64_data->syscall_dispatch = 1;  /* SYSCALL_DISPATCH_FILTER_BLOCK */
-        if (fs32_sel) __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
-    }
+    if (fs32_sel &&
+        !is_inside_signal_stack( (void *)RSP_sig(sigcontext )) &&
+        !is_inside_syscall( RSP_sig(sigcontext) ))
+        __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
 #elif defined __APPLE__
-    if (!is_inside_signal_stack( data, (void *)RSP_sig(sigcontext )) &&
-        !is_inside_syscall( data, RSP_sig(sigcontext )))
-        _thread_set_tsd_base( (uint64_t)data->teb );
+    if (!is_inside_signal_stack( (void *)RSP_sig(sigcontext )) &&
+        !is_inside_syscall( RSP_sig(sigcontext )))
+        _thread_set_tsd_base( (uint64_t)NtCurrentTeb() );
 #endif
     if (is_16bit( sigcontext )) return;
 #ifdef DS_sig
@@ -806,11 +966,9 @@ static inline void leave_handler( struct thread_data *data, ucontext_t *sigconte
  *
  * Set the register values from a sigcontext.
  */
-static void save_context( struct thread_data *data, struct xcontext *xcontext,
-                          const ucontext_t *sigcontext )
+static void save_context( struct xcontext *xcontext, const ucontext_t *sigcontext )
 {
     CONTEXT *context = &xcontext->c;
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
 
     context->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
     context->Rax    = RAX_sig(sigcontext);
@@ -837,17 +995,12 @@ static void save_context( struct thread_data *data, struct xcontext *xcontext,
     context->SegEs  = ds64_sel;
     context->SegGs  = ds64_sel;
     context->SegSs  = ds64_sel;
-    if (amd64_data)
-    {
-        context->Dr0 = amd64_data->dr0;
-        context->Dr1 = amd64_data->dr1;
-        context->Dr2 = amd64_data->dr2;
-        context->Dr3 = amd64_data->dr3;
-        context->Dr6 = amd64_data->dr6;
-        context->Dr7 = amd64_data->dr7;
-    }
-    else context->Dr7 = 0;
-
+    context->Dr0    = amd64_thread_data()->dr0;
+    context->Dr1    = amd64_thread_data()->dr1;
+    context->Dr2    = amd64_thread_data()->dr2;
+    context->Dr3    = amd64_thread_data()->dr3;
+    context->Dr6    = amd64_thread_data()->dr6;
+    context->Dr7    = amd64_thread_data()->dr7;
     if (FPU_sig(sigcontext))
     {
         XSAVE_AREA_HEADER *xs;
@@ -907,24 +1060,19 @@ static void fixup_frame_fpu_state( struct syscall_frame *frame, const ucontext_t
  *
  * Build a sigcontext from the register values.
  */
-static void restore_context( struct thread_data *data, const struct xcontext *xcontext,
-                             ucontext_t *sigcontext )
+static void restore_context( const struct xcontext *xcontext, ucontext_t *sigcontext )
 {
     const CONTEXT *context = &xcontext->c;
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
 
-    if (amd64_data)
-    {
-        amd64_data->dr0 = context->Dr0;
-        amd64_data->dr1 = context->Dr1;
-        amd64_data->dr2 = context->Dr2;
-        amd64_data->dr3 = context->Dr3;
-        amd64_data->dr6 = context->Dr6;
-        amd64_data->dr7 = context->Dr7;
-    }
+    amd64_thread_data()->dr0 = context->Dr0;
+    amd64_thread_data()->dr1 = context->Dr1;
+    amd64_thread_data()->dr2 = context->Dr2;
+    amd64_thread_data()->dr3 = context->Dr3;
+    amd64_thread_data()->dr6 = context->Dr6;
+    amd64_thread_data()->dr7 = context->Dr7;
     set_sigcontext( context, sigcontext );
     if (FPU_sig(sigcontext)) memcpy( FPU_sig(sigcontext), &context->FltSave, sizeof(context->FltSave) );
-    leave_handler( data, sigcontext );
+    leave_handler( sigcontext );
 }
 
 
@@ -936,7 +1084,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
     NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
-        get_syscall_frame(get_thread_data())->restore_flags |= CONTEXT_INTEGER;
+        get_syscall_frame()->restore_flags |= CONTEXT_INTEGER;
     return status;
 }
 
@@ -956,7 +1104,7 @@ void *get_native_context( CONTEXT *context )
 void *get_wow_context( CONTEXT *context )
 {
     if (context->SegCs != cs64_sel) return NULL;
-    return get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
+    return get_cpu_area( IMAGE_FILE_MACHINE_I386 );
 }
 
 
@@ -969,11 +1117,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     NTSTATUS ret = STATUS_SUCCESS;
     DWORD flags = context->ContextFlags & ~CONTEXT_AMD64;
     BOOL self = (handle == GetCurrentThread());
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
-
-    if (self && !frame) return STATUS_ACCESS_DENIED;
+    struct syscall_frame *frame = get_syscall_frame();
 
     if ((flags & CONTEXT_XSTATE) && xstate_extended_features)
     {
@@ -991,12 +1135,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
 
     /* debug registers require a server call */
     if (self && (flags & CONTEXT_DEBUG_REGISTERS))
-        self = (amd64_data->dr0 == context->Dr0 &&
-                amd64_data->dr1 == context->Dr1 &&
-                amd64_data->dr2 == context->Dr2 &&
-                amd64_data->dr3 == context->Dr3 &&
-                amd64_data->dr6 == context->Dr6 &&
-                amd64_data->dr7 == context->Dr7);
+        self = (amd64_thread_data()->dr0 == context->Dr0 &&
+                amd64_thread_data()->dr1 == context->Dr1 &&
+                amd64_thread_data()->dr2 == context->Dr2 &&
+                amd64_thread_data()->dr3 == context->Dr3 &&
+                amd64_thread_data()->dr6 == context->Dr6 &&
+                amd64_thread_data()->dr7 == context->Dr7);
 
     if (!self)
     {
@@ -1008,12 +1152,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         if (ret || !self) return ret;
         if (flags & CONTEXT_DEBUG_REGISTERS)
         {
-            amd64_data->dr0 = context->Dr0;
-            amd64_data->dr1 = context->Dr1;
-            amd64_data->dr2 = context->Dr2;
-            amd64_data->dr3 = context->Dr3;
-            amd64_data->dr6 = context->Dr6;
-            amd64_data->dr7 = context->Dr7;
+            amd64_thread_data()->dr0 = context->Dr0;
+            amd64_thread_data()->dr1 = context->Dr1;
+            amd64_thread_data()->dr2 = context->Dr2;
+            amd64_thread_data()->dr3 = context->Dr3;
+            amd64_thread_data()->dr6 = context->Dr6;
+            amd64_thread_data()->dr7 = context->Dr7;
         }
     }
 
@@ -1070,13 +1214,9 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
  */
 NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+    struct syscall_frame *frame = get_syscall_frame();
     DWORD needed_flags = context->ContextFlags & ~CONTEXT_AMD64;
     BOOL self = (handle == GetCurrentThread());
-
-    if (self && !frame) return STATUS_ACCESS_DENIED;
 
     /* debug registers require a server call */
     if (needed_flags & CONTEXT_DEBUG_REGISTERS) self = FALSE;
@@ -1119,7 +1259,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     {
         context->SegDs  = ds64_sel;
         context->SegEs  = ds64_sel;
-        context->SegFs  = amd64_data->fs;
+        context->SegFs  = amd64_thread_data()->fs;
         context->SegGs  = ds64_sel;
         context->ContextFlags |= CONTEXT_SEGMENTS;
     }
@@ -1194,12 +1334,12 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     /* update the cached version of the debug registers */
     if (needed_flags & CONTEXT_DEBUG_REGISTERS)
     {
-        amd64_data->dr0 = context->Dr0;
-        amd64_data->dr1 = context->Dr1;
-        amd64_data->dr2 = context->Dr2;
-        amd64_data->dr3 = context->Dr3;
-        amd64_data->dr6 = context->Dr6;
-        amd64_data->dr7 = context->Dr7;
+        amd64_thread_data()->dr0 = context->Dr0;
+        amd64_thread_data()->dr1 = context->Dr1;
+        amd64_thread_data()->dr2 = context->Dr2;
+        amd64_thread_data()->dr3 = context->Dr3;
+        amd64_thread_data()->dr6 = context->Dr6;
+        amd64_thread_data()->dr7 = context->Dr7;
     }
     set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
     return STATUS_SUCCESS;
@@ -1212,24 +1352,21 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 {
     BOOL self = (handle == GetCurrentThread());
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+    struct syscall_frame *frame = get_syscall_frame();
     I386_CONTEXT *wow_frame;
     const I386_CONTEXT *context = ctx;
     DWORD flags = context->ContextFlags & ~CONTEXT_i386;
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if (self && !frame) return STATUS_ACCESS_DENIED;
 
     /* debug registers require a server call */
     if (self && (flags & CONTEXT_I386_DEBUG_REGISTERS))
-        self = (amd64_data->dr0 == context->Dr0 &&
-                amd64_data->dr1 == context->Dr1 &&
-                amd64_data->dr2 == context->Dr2 &&
-                amd64_data->dr3 == context->Dr3 &&
-                amd64_data->dr6 == context->Dr6 &&
-                amd64_data->dr7 == context->Dr7);
+        self = (amd64_thread_data()->dr0 == context->Dr0 &&
+                amd64_thread_data()->dr1 == context->Dr1 &&
+                amd64_thread_data()->dr2 == context->Dr2 &&
+                amd64_thread_data()->dr3 == context->Dr3 &&
+                amd64_thread_data()->dr6 == context->Dr6 &&
+                amd64_thread_data()->dr7 == context->Dr7);
 
     if (!self)
     {
@@ -1237,17 +1374,17 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
         if (ret || !self) return ret;
         if (flags & CONTEXT_I386_DEBUG_REGISTERS)
         {
-            amd64_data->dr0 = context->Dr0;
-            amd64_data->dr1 = context->Dr1;
-            amd64_data->dr2 = context->Dr2;
-            amd64_data->dr3 = context->Dr3;
-            amd64_data->dr6 = context->Dr6;
-            amd64_data->dr7 = context->Dr7;
+            amd64_thread_data()->dr0 = context->Dr0;
+            amd64_thread_data()->dr1 = context->Dr1;
+            amd64_thread_data()->dr2 = context->Dr2;
+            amd64_thread_data()->dr3 = context->Dr3;
+            amd64_thread_data()->dr6 = context->Dr6;
+            amd64_thread_data()->dr7 = context->Dr7;
         }
         if (!(flags & ~CONTEXT_I386_DEBUG_REGISTERS)) return ret;
     }
 
-    if (!(wow_frame = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
+    if (!(wow_frame = get_cpu_area( IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
 
     if (flags & CONTEXT_I386_INTEGER)
     {
@@ -1260,7 +1397,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     }
     if (flags & CONTEXT_I386_CONTROL)
     {
-        WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+        WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
 
         wow_frame->Esp    = context->Esp;
         wow_frame->Ebp    = context->Ebp;
@@ -1274,7 +1411,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     {
         wow_frame->SegDs = ds64_sel;
         wow_frame->SegEs = ds64_sel;
-        wow_frame->SegFs = amd64_data->fs;
+        wow_frame->SegFs = amd64_thread_data()->fs;
         wow_frame->SegGs = ds64_sel;
     }
     if (flags & CONTEXT_I386_DEBUG_REGISTERS)
@@ -1318,14 +1455,11 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
 NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 {
     DWORD needed_flags;
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
+    struct syscall_frame *frame = get_syscall_frame();
     I386_CONTEXT *wow_frame, *context = ctx;
     BOOL self = (handle == GetCurrentThread());
 
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if (self && !frame) return STATUS_ACCESS_DENIED;
 
     needed_flags = context->ContextFlags & ~CONTEXT_i386;
 
@@ -1339,17 +1473,17 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
         /* update the cached version of the debug registers */
         if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
         {
-            amd64_data->dr0 = context->Dr0;
-            amd64_data->dr1 = context->Dr1;
-            amd64_data->dr2 = context->Dr2;
-            amd64_data->dr3 = context->Dr3;
-            amd64_data->dr6 = context->Dr6;
-            amd64_data->dr7 = context->Dr7;
+            amd64_thread_data()->dr0 = context->Dr0;
+            amd64_thread_data()->dr1 = context->Dr1;
+            amd64_thread_data()->dr2 = context->Dr2;
+            amd64_thread_data()->dr3 = context->Dr3;
+            amd64_thread_data()->dr6 = context->Dr6;
+            amd64_thread_data()->dr7 = context->Dr7;
         }
         if (!(needed_flags & ~CONTEXT_I386_DEBUG_REGISTERS)) return ret;
     }
 
-    if (!(wow_frame = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
+    if (!(wow_frame = get_cpu_area( IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
 
     if (needed_flags & CONTEXT_I386_INTEGER)
     {
@@ -1375,7 +1509,7 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
     {
         context->SegDs = ds64_sel;
         context->SegEs = ds64_sel;
-        context->SegFs = amd64_data->fs;
+        context->SegFs = amd64_thread_data()->fs;
         context->SegGs = ds64_sel;
         context->ContextFlags |= CONTEXT_I386_SEGMENTS;
     }
@@ -1430,8 +1564,7 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
 /***********************************************************************
  *           setup_raise_exception
  */
-static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcontext,
-                                   EXCEPTION_RECORD *rec, struct xcontext *xcontext )
+static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec, struct xcontext *xcontext )
 {
     ULONG_PTR rsp;
     CONTEXT *context = &xcontext->c;
@@ -1441,20 +1574,37 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
     XSAVE_AREA_HEADER *src_xs;
     void *callback;
 
-    status = send_debug_event( data, rec, context, TRUE );
+    if (rec->ExceptionCode == EXCEPTION_SINGLE_STEP)
+    {
+        /* when single stepping can't tell whether this is a hw bp or a
+         * single step interrupt. try to avoid as much overhead as possible
+         * and only do a server call if there is any hw bp enabled. */
+
+        if (!(context->EFlags & 0x100) || (context->Dr7 & 0xff))
+        {
+            /* (possible) hardware breakpoint, fetch the debug registers */
+            DWORD saved_flags = context->ContextFlags;
+            context->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            NtGetContextThread(GetCurrentThread(), context);
+            context->ContextFlags |= saved_flags;  /* restore flags */
+        }
+        context->EFlags &= ~0x100;  /* clear single-step flag */
+    }
+
+    status = send_debug_event( rec, context, TRUE, TRUE );
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
     {
-        restore_context( data, xcontext, sigcontext );
+        restore_context( xcontext, sigcontext );
         return;
     }
 
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Rip--;
 
-    rsp = is_16bit(sigcontext) ? get_wow_teb(data->teb)->SystemReserved1[0] : RSP_sig(sigcontext);
+    rsp = is_16bit(sigcontext) ? get_wow_teb( NtCurrentTeb() )->SystemReserved1[0] : RSP_sig(sigcontext);
     rsp &= ~(ULONG_PTR)15;
     stack_size = rsp - ((rsp - sizeof(*stack) - xstate_size) & ~(ULONG_PTR)63);
-    stack = virtual_setup_exception( data, (void *)rsp, stack_size, rec );
+    stack = virtual_setup_exception( (void *)rsp, stack_size, rec );
     stack->rec               = *rec;
     stack->context           = *context;
     stack->machine_frame.rip = context->Rip;
@@ -1484,7 +1634,24 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
         R10_sig(sigcontext) = RIP_sig(sigcontext);
         RIP_sig(sigcontext) = (ULONG64)callback;
     }
-    leave_handler( data, sigcontext );
+    leave_handler( sigcontext );
+}
+
+
+/***********************************************************************
+ *           setup_exception
+ *
+ * Setup a proper stack frame for the raise function, and modify the
+ * sigcontext so that the return from the signal handler will call
+ * the raise function.
+ */
+static void setup_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
+{
+    struct xcontext context;
+
+    rec->ExceptionAddress = (void *)RIP_sig(sigcontext);
+    save_context( &context, sigcontext );
+    setup_raise_exception( sigcontext, rec, &context );
 }
 
 
@@ -1494,8 +1661,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
 NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
                                    PNTAPCFUNC func, NTSTATUS status )
 {
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
+    struct syscall_frame *frame = get_syscall_frame();
     ULONG64 rsp = context ? context->Rsp : frame->rsp;
     struct apc_stack_layout *stack;
 
@@ -1542,18 +1708,18 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
 /***********************************************************************
  *           call_raise_user_exception_dispatcher
  */
-void call_raise_user_exception_dispatcher( struct thread_data *data )
+void call_raise_user_exception_dispatcher(void)
 {
-    get_syscall_frame(data)->rip = (UINT64)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame()->rip = (UINT64)pKiRaiseUserExceptionDispatcher;
 }
 
 
 /***********************************************************************
  *           call_user_exception_dispatcher
  */
-NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
+NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    struct syscall_frame *frame = get_syscall_frame( data );
+    struct syscall_frame *frame = get_syscall_frame();
     struct exc_stack_layout *stack;
     NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
 
@@ -1635,8 +1801,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "1:\tmovq %rdi,%rsp\n\t"    /* user_rsp */
                    "movq 0x98(%r14),%rbp\n\t"  /* prev_frame->rbp */
                    "ldmxcsr 0xd8(%r14)\n\t"    /* prev_frame->xsave.MxCsr */
-#if defined(__linux__) || defined(__FreeBSD__)
-                   "movb $1,0x340(%r13)\n\t"   /* amd64_thread_data()->syscall_dispatch */
+#ifdef __linux__
                    "movw 0x338(%r13),%ax\n"    /* amd64_thread_data()->fs */
                    "testw %ax,%ax\n\t"
                    "jz 1f\n\t"
@@ -1739,12 +1904,12 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
  */
 NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len )
 {
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
+    struct syscall_frame *frame = get_syscall_frame();
     ULONG64 rsp = (frame->rsp - offsetof( struct callback_stack_layout, args_data[len] )) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)rsp;
 
-    if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+    if ((char *)ntdll_get_thread_data()->kernel_stack + min_kernel_stack > (char *)&frame)
+        return STATUS_STACK_OVERFLOW;
 
     stack->args              = stack->args_data;
     stack->len               = len;
@@ -1752,7 +1917,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     stack->machine_frame.rip = frame->rip;
     stack->machine_frame.rsp = frame->rsp;
     memcpy( stack->args_data, args, len );
-    return call_user_mode_callback( rsp, ret_ptr, ret_len, pKiUserCallbackDispatcher, data->teb );
+    return call_user_mode_callback( rsp, ret_ptr, ret_len, pKiUserCallbackDispatcher, NtCurrentTeb() );
 }
 
 
@@ -1761,11 +1926,8 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
  */
 NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status )
 {
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-
-    if (!frame->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
-    user_mode_callback_return( ret_ptr, ret_len, status, data->teb );
+    if (!get_syscall_frame()->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
+    user_mode_callback_return( ret_ptr, ret_len, status, NtCurrentTeb() );
 }
 
 
@@ -1852,41 +2014,11 @@ static inline DWORD is_privileged_instr( CONTEXT *context )
 
 
 /***********************************************************************
- *           handle_syscall_opcode
- *
- * Handle syscall or 0x2e opcode.
- */
-static void handle_syscall_opcode( ucontext_t *sigcontext, struct thread_data *data )
-{
-    extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
-    struct syscall_frame *frame = get_syscall_frame( data );
-
-    TRACE_(seh)( "rax %#lx, rip %#lx.\n", (long)RAX_sig(sigcontext), (long)RIP_sig(sigcontext) );
-
-    frame->rip = RIP_sig(sigcontext) + 0xb;
-    frame->rcx = RIP_sig(sigcontext);
-    frame->eflags = EFL_sig(sigcontext);
-    frame->restore_flags = 0;
-    if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
-    RCX_sig(sigcontext) = (ULONG_PTR)frame;
-    R11_sig(sigcontext) = frame->eflags;
-    if (EFL_sig(sigcontext) & 0x100)
-    {
-        EFL_sig(sigcontext) &= ~0x100;  /* clear single-step flag */
-        frame->restore_flags |= CONTEXT_CONTROL;
-    }
-    RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
-    leave_handler( data, sigcontext );
-}
-
-
-/***********************************************************************
  *           handle_interrupt
  *
  * Handle an interrupt.
  */
-static inline BOOL handle_interrupt( struct thread_data *data, ucontext_t *sigcontext,
-                                     EXCEPTION_RECORD *rec, struct xcontext *xcontext )
+static inline BOOL handle_interrupt( ucontext_t *sigcontext, EXCEPTION_RECORD *rec, struct xcontext *xcontext )
 {
     CONTEXT *context = &xcontext->c;
 
@@ -1913,7 +2045,7 @@ static inline BOOL handle_interrupt( struct thread_data *data, ucontext_t *sigco
             case 4: /* BREAKPOINT_UNLOAD_SYMBOLS */
             case 5: /* BREAKPOINT_COMMAND_STRING (>= Win2003) */
                 RIP_sig(sigcontext) += 3;
-                leave_handler( data, sigcontext );
+                leave_handler( sigcontext );
                 return TRUE;
             }
         }
@@ -1923,21 +2055,10 @@ static inline BOOL handle_interrupt( struct thread_data *data, ucontext_t *sigco
         rec->NumberParameters = 1;
         rec->ExceptionInformation[0] = context->Rax;
         break;
-    case 0x2e:
-        if (CS_sig(sigcontext) != cs64_sel)
-        {
-            rec->ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
-            rec->ExceptionAddress = (void *)context->Rip;
-            rec->NumberParameters = 0;
-            break;
-        }
-        RIP_sig(sigcontext) += 2;
-        handle_syscall_opcode( sigcontext, data );
-        return TRUE;
     default:
         return FALSE;
     }
-    setup_raise_exception( data, sigcontext, rec, xcontext );
+    setup_raise_exception( sigcontext, rec, xcontext );
     return TRUE;
 }
 
@@ -1991,8 +2112,7 @@ union atl_thunk
  *
  * Check if code destination is an ATL thunk, and emulate it if so.
  */
-static BOOL check_atl_thunk( struct thread_data *data, ucontext_t *sigcontext,
-                             EXCEPTION_RECORD *rec, CONTEXT *context )
+static BOOL check_atl_thunk( ucontext_t *sigcontext, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
     const union atl_thunk *thunk = (const union atl_thunk *)rec->ExceptionInformation[1];
     union atl_thunk thunk_copy;
@@ -2072,7 +2192,7 @@ static BOOL check_atl_thunk( struct thread_data *data, ucontext_t *sigcontext,
     return FALSE;
 
  done:
-    leave_handler( data, sigcontext );
+    leave_handler( sigcontext );
     return TRUE;
 }
 
@@ -2082,15 +2202,16 @@ static BOOL check_atl_thunk( struct thread_data *data, ucontext_t *sigcontext,
  *
  * Handle a page fault happening during a system call.
  */
-static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigcontext, EXCEPTION_RECORD *rec, CONTEXT *context )
+static BOOL handle_syscall_fault( ucontext_t *sigcontext, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    struct syscall_frame *frame;
+    struct syscall_frame *frame = get_syscall_frame();
     DWORD i;
 
-    if (!is_inside_syscall( data, RSP_sig(sigcontext) )) return FALSE;
+    if (!is_inside_syscall( RSP_sig(sigcontext) )) return FALSE;
 
-    TRACE_(seh)( "code=%x flags=%x addr=%p ip=%lx\n",
-                 rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress, context->Rip );
+    TRACE_(seh)( "code=%x flags=%x addr=%p ip=%lx tid=%04x\n",
+                 rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress,
+                 context->Rip, GetCurrentThreadId() );
     for (i = 0; i < rec->NumberParameters; i++)
         TRACE_(seh)( " info[%d]=%016lx\n", i, rec->ExceptionInformation[i] );
     TRACE_(seh)( " rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx\n",
@@ -2102,25 +2223,23 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
     TRACE_(seh)( " r12=%016lx r13=%016lx r14=%016lx r15=%016lx\n",
                  context->R12, context->R13, context->R14, context->R15 );
 
-    if (data->jmp_buf)
+    if (ntdll_get_thread_data()->jmp_buf)
     {
         TRACE_(seh)( "returning to handler\n" );
-        RDI_sig(sigcontext) = (ULONG_PTR)data->jmp_buf;
+        RDI_sig(sigcontext) = (ULONG_PTR)ntdll_get_thread_data()->jmp_buf;
         RSI_sig(sigcontext) = 1;
         RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
-        data->jmp_buf = NULL;
-        return TRUE;
+        ntdll_get_thread_data()->jmp_buf = NULL;
     }
-    if ((frame = get_syscall_frame( data )))
+    else
     {
         TRACE_(seh)( "returning to user mode ip=%016lx ret=%08x\n", frame->rip, rec->ExceptionCode );
         RAX_sig(sigcontext) = rec->ExceptionCode;
-        R13_sig(sigcontext) = (ULONG_PTR)data->teb;
+        R13_sig(sigcontext) = (ULONG_PTR)NtCurrentTeb();
         RSP_sig(sigcontext) = (ULONG_PTR)frame;
         RIP_sig(sigcontext) = (ULONG_PTR)__wine_syscall_dispatcher_return;
-        return TRUE;
     }
-    return FALSE;
+    return TRUE;
 }
 
 
@@ -2129,9 +2248,9 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *sigconte
  *
  * Handle a trap exception during a system call.
  */
-static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontext, siginfo_t *siginfo )
+static BOOL handle_syscall_trap( ucontext_t *sigcontext, siginfo_t *siginfo )
 {
-    struct syscall_frame *frame = get_syscall_frame( data );
+    struct syscall_frame *frame = get_syscall_frame();
 
     /* disallow single-stepping through a syscall */
 
@@ -2150,11 +2269,9 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
         R10_sig( sigcontext ) = RCX_sig( sigcontext );
         fixup_frame_fpu_state( frame, sigcontext );
     }
-    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ &&
-             (is_inside_syscall( data, RSP_sig(sigcontext) ) ||
-              is_inside_signal_stack( data, (void *)RSP_sig(sigcontext) )))
+    else if (siginfo->si_code == 4 /* TRAP_HWBKPT */ && is_inside_syscall( RSP_sig(sigcontext) ))
     {
-        TRACE_(seh)( "ignoring HWBKPT rip=%p\n", (void *)RIP_sig(sigcontext) );
+        TRACE_(seh)( "ignoring HWBKPT in syscall rip=%p\n", (void *)RIP_sig(sigcontext) );
         return TRUE;
     }
     else return FALSE;
@@ -2170,7 +2287,6 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
     RCX_sig( sigcontext ) = (ULONG64)frame;
     RSP_sig( sigcontext ) += sizeof(ULONG64);
     EFL_sig( sigcontext ) &= ~0x100;  /* clear single-step flag */
-    leave_handler( data, sigcontext );
     return TRUE;
 }
 
@@ -2180,7 +2296,7 @@ static BOOL handle_syscall_trap( struct thread_data *data, ucontext_t *sigcontex
  *
  * Check for fault caused by invalid %gs value (some copy protection schemes mess with it).
  */
-static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *ucontext )
+static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
 {
     extern const void *__wine_syscall_dispatcher_gs_load_ptr;
     extern const void *__wine_unix_call_dispatcher_gs_load_ptr;
@@ -2188,9 +2304,9 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
     const void *rip = (void *)RIP_sig(ucontext);
     BYTE instr[16];
     unsigned int i, len, prefix_count = 0;
+    TEB *teb = NtCurrentTeb();
     ULONG_PTR cur_gsbase = 0;
 
-    if (!data->teb) return FALSE;
     if (CS_sig(ucontext) != cs64_sel) return FALSE;
     if (((ERROR_sig(ucontext) >> 1) & 0x09) == EXCEPTION_EXECUTE_FAULT) return FALSE;
 
@@ -2207,7 +2323,7 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
     /* init_handler() has already reset GSBASE, we can't determine what it was before the signal */
 #endif
 
-    if (cur_gsbase == (ULONG_PTR)data->teb) return FALSE;
+    if (cur_gsbase == (ULONG_PTR)teb) return FALSE;
 
     if (rip != __wine_syscall_dispatcher_gs_load_ptr && rip != __wine_unix_call_dispatcher_gs_load_ptr)
     {
@@ -2256,14 +2372,14 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
         }
     }
 
-    TRACE( "gsbase %016lx teb %p at instr %p, fixing up\n", cur_gsbase, data->teb, instr );
+    TRACE( "gsbase %016lx teb %p at instr %p, fixing up\n", cur_gsbase, teb, instr );
 
 #ifdef __linux__
-    arch_prctl( ARCH_SET_GS, data->teb );
+    arch_prctl( ARCH_SET_GS, teb );
 #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
-    amd64_set_gsbase( data->teb );
+    amd64_set_gsbase( teb );
 #elif defined(__NetBSD__)
-    sysarch( X86_64_SET_GSBASE, &data->teb );
+    sysarch( X86_64_SET_GSBASE, &teb );
 #elif defined(__APPLE__)
     /* leave_handler() will set GSBASE to the TEB */
 #endif
@@ -2276,16 +2392,16 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
  *
  * Handler for SIGSEGV and related errors.
  */
-static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
+    EXCEPTION_RECORD rec = { 0 };
     struct xcontext context;
-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
-    save_context( data, &context, sigcontext );
+    rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+    save_context( &context, ucontext );
 
-    switch(TRAP_sig(sigcontext))
+    switch(TRAP_sig(ucontext))
     {
     case TRAP_x86_OFLOW:   /* Overflow exception */
         rec.ExceptionCode = EXCEPTION_INT_OVERFLOW;
@@ -2302,9 +2418,9 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     case TRAP_x86_SEGNPFLT:  /* Segment not present exception */
     case TRAP_x86_PROTFLT:   /* General protection fault */
         {
-            WORD err = ERROR_sig(sigcontext);
+            WORD err = ERROR_sig(ucontext);
             if (!err && (rec.ExceptionCode = is_privileged_instr( &context.c ))) break;
-            if ((err & 7) == 2 && handle_interrupt( data, sigcontext, &rec, &context )) return;
+            if ((err & 7) == 2 && handle_interrupt( ucontext, &rec, &context )) return;
             rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
             rec.NumberParameters = 2;
             rec.ExceptionInformation[0] = 0;
@@ -2315,12 +2431,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         break;
     case TRAP_x86_PAGEFLT:  /* Page fault */
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (ERROR_sig(sigcontext) >> 1) & 0x09;
+        rec.ExceptionInformation[0] = (ERROR_sig(ucontext) >> 1) & 0x09;
         rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
-        if (!virtual_handle_fault( data, &rec, (void *)RSP_sig(sigcontext) ) ||
-            check_invalid_gsbase( data, sigcontext ))
+        if (!virtual_handle_fault( &rec, (void *)RSP_sig(ucontext) ) || check_invalid_gsbase( ucontext ))
         {
-            leave_handler( data, sigcontext );
+            leave_handler( ucontext );
             return;
         }
         if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
@@ -2332,21 +2447,21 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             /* send EXCEPTION_EXECUTE_FAULT only if data execution prevention is enabled */
             if (!(flags & MEM_EXECUTE_OPTION_DISABLE)) rec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
             if (!(flags & MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION) &&
-                check_atl_thunk( data, sigcontext, &rec, &context.c ))
+                check_atl_thunk( ucontext, &rec, &context.c ))
                 return;
         }
         break;
     case TRAP_x86_ALIGNFLT:  /* Alignment check exception */
-        if (EFL_sig(sigcontext) & 0x00040000)
+        if (EFL_sig(ucontext) & 0x00040000)
         {
-            EFL_sig(sigcontext) &= ~0x00040000;  /* reset AC flag */
-            leave_handler( data, sigcontext );
+            EFL_sig(ucontext) &= ~0x00040000;  /* reset AC flag */
+            leave_handler( ucontext );
             return;
         }
         rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
         break;
     default:
-        ERR_(seh)( "Got unexpected trap %ld\n", (ULONG_PTR)TRAP_sig(sigcontext) );
+        ERR_(seh)( "Got unexpected trap %ld\n", (ULONG_PTR)TRAP_sig(ucontext) );
         /* fall through */
     case TRAP_x86_NMI:       /* NMI interrupt */
     case TRAP_x86_DNA:       /* Device not available exception */
@@ -2357,8 +2472,8 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
         break;
     }
-    if (handle_syscall_fault( data, sigcontext, &rec, &context.c )) return;
-    setup_raise_exception( data, sigcontext, &rec, &context );
+    if (handle_syscall_fault( ucontext, &rec, &context.c )) return;
+    setup_raise_exception( ucontext, &rec, &context );
 }
 
 
@@ -2367,34 +2482,21 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGTRAP.
  */
-static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
+    EXCEPTION_RECORD rec = { 0 };
     struct xcontext context;
-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
-    if (handle_syscall_trap( data, sigcontext, siginfo )) return;
+    if (handle_syscall_trap( ucontext, siginfo )) return;
 
-    save_context( data, &context, sigcontext );
+    rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+    save_context( &context, ucontext );
 
-    switch (TRAP_sig(sigcontext))
+    switch (TRAP_sig(ucontext))
     {
     case TRAP_x86_TRCTRAP:
         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
-
-        /* when single stepping can't tell whether this is a hw bp or a
-         * single step interrupt. try to avoid as much overhead as possible
-         * and only do a server call if there is any hw bp enabled. */
-        if (!(context.c.EFlags & 0x100) || (context.c.Dr7 & 0xff))
-        {
-            /* (possible) hardware breakpoint, fetch the debug registers */
-            DWORD saved_flags = context.c.ContextFlags;
-            context.c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            NtGetContextThread(GetCurrentThread(), &context.c);
-            context.c.ContextFlags |= saved_flags;  /* restore flags */
-        }
-        context.c.EFlags &= ~0x100;  /* clear single-step flag */
         break;
     case TRAP_x86_BPTFLT:
         rec.ExceptionAddress = (char *)rec.ExceptionAddress - 1;  /* back up over the int3 instruction */
@@ -2405,7 +2507,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         rec.ExceptionInformation[0] = 0;
         break;
     }
-    setup_raise_exception( data, sigcontext, &rec, &context );
+    setup_raise_exception( ucontext, &rec, &context );
 }
 
 
@@ -2414,14 +2516,13 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGFPE.
  */
-static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
+    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(ucontext) };
     struct xcontext context;
-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(sigcontext) };
 
-    save_context( data, &context, sigcontext );
+    save_context( &context, sigcontext );
 
     switch (siginfo->si_code)
     {
@@ -2455,32 +2556,14 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         break;
     }
 
-    if (TRAP_sig(sigcontext) == TRAP_x86_CACHEFLT)
+    if (TRAP_sig(ucontext) == TRAP_x86_CACHEFLT)
     {
         rec.NumberParameters = 2;
         rec.ExceptionInformation[0] = 0;
         rec.ExceptionInformation[1] = context.c.FltSave.MxCsr;
-        if (CS_sig(sigcontext) != cs64_sel)
-        {
-            switch (siginfo->si_code)
-            {
-            case FPE_FLTDIV:
-            case FPE_FLTINV:
-                rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
-                break;
-            case FPE_FLTOVF:
-            case FPE_FLTUND:
-            case FPE_FLTRES:
-                rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_FAULTS;
-                break;
-            default:
-                FIXME("unknown SIMD exception: %#x\n", siginfo->si_code);
-                rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
-                break;
-            }
-        }
+        if (CS_sig(ucontext) != cs64_sel) rec.ExceptionCode = STATUS_FLOAT_MULTIPLE_TRAPS;
     }
-    setup_raise_exception( data, sigcontext, &rec, &context );
+    setup_raise_exception( sigcontext, &rec, &context );
 }
 
 
@@ -2489,10 +2572,9 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGINT.
  */
-static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
     HANDLE handle;
 
     if (p__wine_ctrl_routine)
@@ -2501,7 +2583,7 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
                                p__wine_ctrl_routine, 0 /* CTRL_C_EVENT */, 0, 0, 0, 0, NULL ))
             NtClose( handle );
     }
-    leave_handler( data, sigcontext );
+    leave_handler( ucontext );
 }
 
 
@@ -2510,17 +2592,12 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGABRT.
  */
-static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
-    struct xcontext context;
-    EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
-                             .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
-                             .ExceptionAddress = (void *)RIP_sig(sigcontext) };
+    ucontext_t *ucontext = init_handler( sigcontext );
+    EXCEPTION_RECORD rec = { EXCEPTION_WINE_ASSERTION, EXCEPTION_NONCONTINUABLE };
 
-    save_context( data, &context, sigcontext );
-    setup_raise_exception( data, sigcontext, &rec, &context );
+    setup_exception( ucontext, &rec );
 }
 
 
@@ -2529,13 +2606,12 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGQUIT.
  */
-static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
 
-    if (is_inside_syscall( data, RSP_sig(sigcontext) )) abort_thread( 0 );
-    user_mode_abort_thread( 0, get_syscall_frame( data ));
+    if (!is_inside_syscall( RSP_sig(ucontext) )) user_mode_abort_thread( 0, get_syscall_frame() );
+    abort_thread( 0 );
 }
 
 
@@ -2544,24 +2620,19 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
  *
  * Handler for SIGUSR1, used to signal a thread that it got suspended.
  */
-static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    ucontext_t *ucontext = init_handler( sigcontext );
 
-    if (!data->teb)
+    if (is_inside_syscall( RSP_sig(ucontext) ))
     {
-        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
-    }
-    else if (is_inside_syscall( data, RSP_sig(sigcontext) ))
-    {
-        struct syscall_frame *frame = get_syscall_frame( data );
+        struct syscall_frame *frame = get_syscall_frame();
         ULONG64 saved_compaction = 0;
         I386_CONTEXT *wow_context;
         struct xcontext *context;
 
-        context = (struct xcontext *)(((ULONG_PTR)RSP_sig(sigcontext) - 128 /* red zone */ - sizeof(*context)) & ~15);
-        if ((char *)context < (char *)get_kernel_stack( data ))
+        context = (struct xcontext *)(((ULONG_PTR)RSP_sig(ucontext) - 128 /* red zone */ - sizeof(*context)) & ~15);
+        if ((char *)context < (char *)ntdll_get_thread_data()->kernel_stack)
         {
             ERR_(seh)( "kernel stack overflow.\n" );
             return;
@@ -2571,7 +2642,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         {
             frame->restore_flags &= ~RESTORE_FLAGS_INCOMPLETE_FRAME_CONTEXT;
             frame->eflags = 0x200;
-            fixup_frame_fpu_state( frame, sigcontext );
+            fixup_frame_fpu_state( frame, ucontext );
         }
         NtGetContextThread( GetCurrentThread(), &context->c );
         if (xstate_extended_features)
@@ -2589,10 +2660,10 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             context->c.ContextFlags &= ~0x40;
             frame->restore_flags |= 0x40;
         }
-        if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
+        if ((wow_context = get_cpu_area( IMAGE_FILE_MACHINE_I386 ))
              && (wow_context->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
         {
-            WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+            WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
 
             cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
         }
@@ -2602,36 +2673,43 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     {
         struct xcontext context;
 
-        save_context( data, &context, sigcontext );
+        save_context( &context, ucontext );
         context.c.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         if (is_wow64() && context.c.SegCs == cs64_sel) context.c.ContextFlags |= CONTEXT_EXCEPTION_ACTIVE;
         wait_suspend( &context.c );
-        restore_context( data, &context, sigcontext );
+        restore_context( &context, ucontext );
     }
 }
 
 
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef __APPLE__
 /**********************************************************************
  *		sigsys_handler
  *
  * Handler for SIGSYS, signals that a non-existent system call was invoked.
- * On Mac, this is only called on macOS 14 Sonoma and later.
+ * Only called on macOS 14 Sonoma and later.
  */
-static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *sigcontext = _sigcontext;
-    struct thread_data *data = init_handler( sigcontext );
+    extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
+    ucontext_t *ucontext = init_handler( sigcontext );
+    struct syscall_frame *frame = get_syscall_frame();
 
-#ifdef __linux__
-    if (!syscall_dispatch_enabled)
+    TRACE_(seh)("SIGSYS, rax %#llx, rip %#llx.\n", RAX_sig(ucontext), RIP_sig(ucontext));
+
+    frame->rip = RIP_sig(ucontext) + 0xb;
+    frame->rcx = RIP_sig(ucontext);
+    frame->eflags = EFL_sig(ucontext);
+    frame->restore_flags = 0;
+    if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
+    RCX_sig(ucontext) = (ULONG_PTR)frame;
+    R11_sig(ucontext) = frame->eflags;
+    if (EFL_sig(ucontext) & 0x100)
     {
-        prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0 );
-        RIP_sig(sigcontext) -= 2;  /* retry the syscall */
-        return;
+        EFL_sig(ucontext) &= ~0x100;  /* clear single-step flag */
+        frame->restore_flags |= CONTEXT_CONTROL;
     }
-#endif
-    handle_syscall_opcode( _sigcontext, data );
+    RIP_sig(ucontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
 }
 #endif
 
@@ -2656,16 +2734,6 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
     if ((ret = modify_ldt( &ldt_info ))) ERR( "modify_ldt failed %d\n", ret );
 #elif defined(__APPLE__)
     if (i386_set_ldt(sel >> 3, (union ldt_entry *)&entry, 1) < 0) perror("i386_set_ldt");
-#elif defined(__FreeBSD__)
-    struct i386_ldt_args p;
-    p.start = sel >> 3;
-    p.descs = (struct user_segment_descriptor *)&entry;
-    p.num   = 1;
-    if (sysarch(I386_SET_LDT, &p) == -1)
-    {
-        perror("i386_set_ldt");
-        exit(1);
-    }
 #else
     fprintf( stderr, "No LDT support on this platform\n" );
     exit(1);
@@ -2680,6 +2748,7 @@ NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *inf
 {
     THREAD_BASIC_INFORMATION tbi;
     NTSTATUS status;
+    TEB *teb = NtCurrentTeb();
 
     if (len != sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
     if (info->Selector >> 16) return STATUS_UNSUCCESSFUL;
@@ -2690,13 +2759,19 @@ NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *inf
         status = NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL );
         if (status) return status;
     }
-    else
-    {
-        TEB *teb = NtCurrentTeb();
-        if (!teb) return STATUS_ACCESS_DENIED;
-        tbi.ClientId = teb->ClientId;
-    }
+    else tbi.ClientId = teb->ClientId;
+
     return ldt_get_entry( info->Selector, tbi.ClientId, &info->Entry );
+}
+
+
+/**********************************************************************
+ *             signal_init_threading
+ */
+void signal_init_threading(void)
+{
+    __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
+    __asm__( "movw %%ss,%0" : "=m" (ds64_sel) );
 }
 
 
@@ -2732,15 +2807,6 @@ void signal_free_thread( TEB *teb )
     if (teb->WowTebOffset && !fs32_sel) ldt_free_entry( thread_data->fs );
 }
 
-
-/**********************************************************************
- *		signal_disable_syscall_dispatch
- */
-void signal_disable_syscall_dispatch(void)
-{
-    if (InterlockedExchange( &syscall_dispatch_enabled, FALSE )) TRACE_(seh)( "disabled\n" );
-}
-
 #ifdef __APPLE__
 /**********************************************************************
  *		mac_thread_gsbase
@@ -2759,47 +2825,28 @@ static void *mac_thread_gsbase(void)
 }
 #endif
 
-#ifdef __linux__
-static uintptr_t libc_addr, libc_size;
-
-static int libc_addr_cb( struct dl_phdr_info *info, size_t info_size, void *arg )
-{
-    uintptr_t restorer_addr = (uintptr_t)arg;
-    uintptr_t size = 0;
-
-    for (unsigned int i = 0; i < info->dlpi_phnum; ++i)
-        size = max( size, info->dlpi_phdr[i].p_vaddr + info->dlpi_phdr[i].p_memsz );
-
-    if (restorer_addr < info->dlpi_addr || restorer_addr >= info->dlpi_addr + size)
-        return 0;
-
-    libc_addr = info->dlpi_addr;
-    libc_size = size;
-    TRACE_(seh)( "found signal trampoline in %s\n", info->dlpi_name);
-    return 1;
-}
-#endif
 
 /**********************************************************************
  *		signal_init_process
  */
-void signal_init_process( TEB *teb )
+void signal_init_process(void)
 {
     struct sigaction sig_act;
-    WOW_TEB *wow_teb = get_wow_teb( teb );
-    void *ptr;
+    WOW_TEB *wow_teb = get_wow_teb( NtCurrentTeb() );
+    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
+    void *ptr, *kernel_stack = (char *)thread_data->kernel_stack + kernel_stack_size;
 
     if (user_shared_data->XState.Size) xstate_size = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
-    xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
+
+    thread_data->syscall_frame = (struct syscall_frame *)(((ULONG_PTR)kernel_stack - frame_size) & ~(ULONG_PTR)63);
 
     /* sneak in a syscall dispatcher pointer at a fixed address (7ffe1000) */
     ptr = (char *)user_shared_data + page_size;
     anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
     *(void **)ptr = __wine_syscall_dispatcher;
 
-    __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
-    __asm__( "movw %%ss,%0" : "=m" (ds64_sel) );
+    xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
 
     if (wow_teb)
     {
@@ -2808,13 +2855,10 @@ void signal_init_process( TEB *teb )
         fs32_sel = alloc_fs_sel( -1, wow_teb );
 #elif defined(__APPLE__)
         cs32_sel = ldt_alloc_entry( ldt_make_cs32_entry() );
-#elif defined(__FreeBSD__)
-        cs32_sel = GSEL(GUCODE32_SEL, SEL_UPL);
 #endif
     }
 
-    alloc_syscall_frame( (frame_size + 63) & ~63 );
-    signal_alloc_thread( teb );
+    signal_alloc_thread( NtCurrentTeb() );
 
     sig_act.sa_mask = server_block_set;
     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
@@ -2835,29 +2879,10 @@ void signal_init_process( TEB *teb )
     if (sigaction( SIGSEGV, &sig_act, NULL ) == -1) goto error;
     if (sigaction( SIGILL, &sig_act, NULL ) == -1) goto error;
     if (sigaction( SIGBUS, &sig_act, NULL ) == -1) goto error;
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef __APPLE__
     sig_act.sa_sigaction = sigsys_handler;
     if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
 #endif
-
-#ifdef __linux__
-    if (syscall_dispatch_enabled)
-    {
-        struct sigaction act;
-
-        if (sigaction( SIGSYS, NULL, &act ) == -1)
-        {
-            WARN_(seh)( "failed to retrieve signal restorer trampoline\n" );
-            syscall_dispatch_enabled = FALSE;
-        }
-        else if (!dl_iterate_phdr( libc_addr_cb, act.sa_restorer ))
-        {
-            WARN_(seh)( "could not find library containing signal restorer trampoline\n" );
-            syscall_dispatch_enabled = FALSE;
-        }
-    }
-#endif
-
     return;
 
  error:
@@ -2869,11 +2894,10 @@ void signal_init_process( TEB *teb )
 /***********************************************************************
  *           init_syscall_frame
  */
-void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, TEB *teb )
 {
-    struct thread_data *data = get_thread_data();
-    struct syscall_frame *frame = get_syscall_frame( data );
-    struct amd64_thread_data *thread_data = amd64_thread_data( data );
+    struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&teb->GdiTebBatch;
+    struct syscall_frame *frame = ((struct ntdll_thread_data *)&teb->GdiTebBatch)->syscall_frame;
     CONTEXT *ctx, context = { 0 };
     I386_CONTEXT *wow_context;
     void *callback;
@@ -2888,12 +2912,8 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         arch_prctl( ARCH_GET_FS, &thread_data->pthread_teb );
         alloc_fs_sel( fs32_sel >> 3, get_wow_teb( teb ));
     }
-    if (syscall_dispatch_enabled && prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
-                                           libc_addr, libc_size, &thread_data->syscall_dispatch ) < 0)
-        WARN_(seh)( "could not enable syscall user dispatch\n" );
 #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
     amd64_set_gsbase( teb );
-    amd64_get_fsbase( &thread_data->pthread_teb );
 #elif defined(__NetBSD__)
     sysarch( X86_64_SET_GSBASE, &teb );
 #elif defined (__APPLE__)
@@ -2917,10 +2937,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     context.FltSave.ControlWord = 0x27f;
     context.FltSave.MxCsr = context.MxCsr = 0x1f80;
 
-    if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
+    if ((wow_context = get_cpu_area( IMAGE_FILE_MACHINE_I386 )))
     {
         wow_context->ContextFlags = CONTEXT_I386_ALL;
-        if (user_shared_data->XState.EnabledFeatures) wow_context->ContextFlags |= CONTEXT_I386_XSTATE;
         wow_context->Eax = (ULONG_PTR)entry;
         wow_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         wow_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
@@ -2936,7 +2955,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
         *(XSAVE_FORMAT *)wow_context->ExtendedRegisters = context.FltSave;
     }
 
-    if (data->suspend) wait_suspend( &context );
+    if (suspend) wait_suspend( &context );
 
     ctx = (CONTEXT *)((ULONG_PTR)context.Rsp & ~15) - 1;
     *ctx = context;
@@ -2983,20 +3002,20 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                    __ASM_CFI(".cfi_rel_offset %r15,-0x28\n\t")
                    "leaq 0x10(%rbp),%r9\n\t"       /* syscall_cfa */
                    /* set syscall frame */
-                   "movq 0x378(%rdx),%r8\n\t"      /* thread_data->syscall_frame */
+                   "movq 0x378(%rcx),%r8\n\t"      /* thread_data->syscall_frame */
                    "orq %r8,%r8\n\t"
                    "jnz 1f\n\t"
                    "movq %rsp,%r8\n\t"
-                   "subq 0x328(%rdx),%r8\n\t"      /* amd64_thread_data()->frame_size */
+                   "subq 0x328(%rcx),%r8\n\t"      /* amd64_thread_data()->frame_size */
                    "andq $~63,%r8\n\t"
-                   "movq %r8,0x378(%rdx)\n"        /* thread_data->syscall_frame */
+                   "movq %r8,0x378(%rcx)\n"        /* thread_data->syscall_frame */
                    "1:\tmovq $0,0xa0(%r8)\n\t"     /* frame->prev_frame */
                    "movq %r9,0xa8(%r8)\n\t"        /* frame->syscall_cfa */
                    "movl $0,0xb4(%r8)\n\t"         /* frame->restore_flags */
-                   "stmxcsr 0x33c(%rdx)\n\t"       /* amd64_thread_data()->mxcsr */
+                   "stmxcsr 0x33c(%rcx)\n\t"       /* amd64_thread_data()->mxcsr */
                    /* switch to kernel stack */
                    "movq %r8,%rsp\n\t"
-                   "movq %rdx,%r13\n\t"            /* teb */
+                   "movq %rcx,%r13\n\t"            /* teb */
                    "call " __ASM_NAME("init_syscall_frame") "\n\t"
                    "movq %rsp,%rcx\n\t"            /* frame */
                    "jmp " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
@@ -3062,19 +3081,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    /* The xsavec instruction is not supported by
                     * binutils < 2.25. */
                    ".byte 0x48, 0x0f, 0xc7, 0xa1, 0xc0, 0x00, 0x00, 0x00\n\t" /* xsavec64 0xc0(%rcx) */
-                   "testl $2,0x2c0(%rcx)\n\t"      /* frame->xstate.Mask */
-                   "jnz 3f\n\t"
                    "stmxcsr 0xd8(%rcx)\n\t"        /* frame->xsave.MxCsr */
-                   "movdqa %xmm6,0x1c0(%rcx)\n\t"
-                   "movdqa %xmm7,0x1d0(%rcx)\n\t"
-                   "movdqa %xmm8,0x1e0(%rcx)\n\t"
-                   "movdqa %xmm9,0x1f0(%rcx)\n\t"
-                   "movdqa %xmm10,0x200(%rcx)\n\t"
-                   "movdqa %xmm11,0x210(%rcx)\n\t"
-                   "movdqa %xmm12,0x220(%rcx)\n\t"
-                   "movdqa %xmm13,0x230(%rcx)\n\t"
-                   "movdqa %xmm14,0x240(%rcx)\n\t"
-                   "movdqa %xmm15,0x250(%rcx)\n\t"
                    "jmp 3f\n"
                    "1:\txsave64 0xc0(%rcx)\n\t"
                    "jmp 3f\n"
@@ -3108,7 +3115,6 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     * (on macOS, signal handlers set gsbase to pthread_teb when on the kernel stack).
                     */
 #ifdef __linux__
-                   "movb $0,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
                    "movq 0x320(%r13),%rsi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "testq %rsi,%rsi\n\t"
                    "jz 2f\n\t"
@@ -3119,28 +3125,6 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "1:\tmov $0x1002,%edi\n\t"      /* ARCH_SET_FS */
                    "mov $158,%eax\n\t"             /* SYS_arch_prctl */
                    "syscall\n\t"
-                   "leaq -0x98(%rbp),%rcx\n"
-                   "2:\n\t"
-#elif defined(__FreeBSD__)
-                   "movq 0x320(%r13),%rsi\n\t"     /* amd64_thread_data()->pthread_teb */
-                   "testq %rsi,%rsi\n\t"
-                   "jz 2f\n\t"
-                   "cmpb $0,0x7ffe028a\n\t"        /* user_shared_data->ProcessorFeatures[PF_RDWRFSGSBASE_AVAILABLE] */
-                   "jz 1f\n\t"
-                   "wrfsbase %rsi\n\t"
-                   "jmp 2f\n"
-                   "1:\n\t"
-                   "pushq %r8\n\t"
-                   "pushq %r9\n\t"
-                   "pushq %r10\n\t"
-                   "pushq %r11\n\t"
-                   "movq $0xa5,%rax\n\t"           /* sysarch */
-                   "movq $0x81,%rdi\n\t"           /* AMD64_SET_FSBASE */
-                   "syscall\n\t"
-                   "popq %r11\n\t"
-                   "popq %r10\n\t"
-                   "popq %r9\n\t"
-                   "popq %r8\n\t"
                    "leaq -0x98(%rbp),%rcx\n"
                    "2:\n\t"
 #elif defined __APPLE__
@@ -3189,17 +3173,11 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_remember_state\n\t")
                    __ASM_CFI_CFA_IS_AT2(rcx, 0xa8, 0x01) /* frame->syscall_cfa */
                    "leaq 0x70(%rcx),%rsp\n\t"      /* %rsp > frame means no longer inside syscall */
-#if defined(__linux__) || defined(__FreeBSD__)
-                   "movb $1,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
+#ifdef __linux__
                    "movw 0x338(%r13),%dx\n"        /* amd64_thread_data()->fs */
                    "testw %dx,%dx\n\t"
                    "jz 1f\n\t"
                    "movw %dx,%fs\n"
-# ifdef __FreeBSD__
-                   /* reset %ss (after sysret) for AMD */
-                   "movw $0x3b,%dx\n\t"           /* GSEL(GUDATA_SEL, SEL_UPL) */
-                   "movw %dx,%ss\n\t"
-# endif
                    "1:\n\t"
 #elif defined __APPLE__
                    "movq %rax,%r8\n\t"
@@ -3426,7 +3404,6 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    __ASM_CFI(".cfi_undefined %rdi\n\t")
                    __ASM_CFI(".cfi_undefined %rsi\n\t")
 #ifdef __linux__
-                   "movb $0,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
                    "movq 0x320(%r13),%rsi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "testq %rsi,%rsi\n\t"
                    "jz 2f\n\t"
@@ -3437,27 +3414,6 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "1:\tmov $0x1002,%edi\n\t"      /* ARCH_SET_FS */
                    "mov $158,%eax\n\t"             /* SYS_arch_prctl */
                    "syscall\n\t"
-                   "2:\n\t"
-#elif defined(__FreeBSD__)
-                   "movq 0x320(%r13),%rsi\n\t"     /* amd64_thread_data()->pthread_teb */
-                   "testq %rsi,%rsi\n\t"
-                   "jz 2f\n\t"
-                   "cmpb $0,0x7ffe028a\n\t"        /* user_shared_data->ProcessorFeatures[PF_RDWRFSGSBASE_AVAILABLE] */
-                   "jz 1f\n\t"
-                   "wrfsbase %rsi\n\t"
-                   "jmp 2f\n"
-                   "1:\n\t"
-                   "pushq %r8\n\t"
-                   "pushq %r9\n\t"
-                   "pushq %r10\n\t"
-                   "pushq %r11\n\t"
-                   "movq $0xa5,%rax\n\t"           /* sysarch */
-                   "movq $0x81,%rdi\n\t"           /* AMD64_SET_FSBASE */
-                   "syscall\n\t"
-                   "popq %r11\n\t"
-                   "popq %r10\n\t"
-                   "popq %r9\n\t"
-                   "popq %r8\n\t"
                    "2:\n\t"
 #elif defined __APPLE__
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
@@ -3485,17 +3441,11 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    /* switch to user stack */
                    "movq 0x88(%rcx),%rsp\n\t"
                    __ASM_CFI(".cfi_restore_state\n\t")
-#if defined(__linux__) || defined(__FreeBSD__)
-                   "movb $1,0x340(%r13)\n\t"       /* amd64_thread_data()->syscall_dispatch */
+#ifdef __linux__
                    "movw 0x338(%r13),%dx\n"        /* amd64_thread_data()->fs */
                    "testw %dx,%dx\n\t"
                    "jz 1f\n\t"
                    "movw %dx,%fs\n"
-# ifdef __FreeBSD__
-                   /* reset %ss (after sysret) for AMD */
-                   "movw $0x3b,%dx\n\t"           /* GSEL(GUDATA_SEL, SEL_UPL) */
-                   "movw %dx,%ss\n\t"
-# endif
                    "1:\n\t"
 #elif defined __APPLE__
                    "movq %rax,%rdx\n\t"

@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for the Wine 12 RC2 compiler. */
 /*
  * HLSL parser
  *
@@ -83,7 +84,11 @@ Buffer                  {return KW_BUFFER;              }
 ByteAddressBuffer       {return KW_BYTEADDRESSBUFFER;   }
 case                    {return KW_CASE;                }
 cbuffer                 {return KW_CBUFFER;             }
-centroid                {return KW_CENTROID;            }
+centroid/({WS}|{NEWLINE})+[A-Za-z_] {return KW_CENTROID;}
+centroid                {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
 column_major            {return KW_COLUMN_MAJOR;        }
 ComputeShader           {return KW_COMPUTESHADER;       }
 compile                 {return KW_COMPILE;             }
@@ -111,9 +116,21 @@ inline                  {return KW_INLINE;              }
 inout                   {return KW_INOUT;               }
 InputPatch              {return KW_INPUTPATCH;          }
 LineStream              {return KW_LINESTREAM;          }
-line                    {return KW_LINE;                }
-lineadj                 {return KW_LINEADJ;             }
-linear                  {return KW_LINEAR;              }
+line/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINE;}
+line                    {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
+lineadj/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINEADJ;}
+lineadj                 {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
+linear/({WS}|{NEWLINE})+[A-Za-z_] {return KW_LINEAR;}
+linear                  {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
 matrix                  {return KW_MATRIX;              }
 namespace               {return KW_NAMESPACE;           }
 nointerpolation         {return KW_NOINTERPOLATION;     }
@@ -126,7 +143,11 @@ pass                    {return KW_PASS;                }
 PixelShader             {return KW_PIXELSHADER;         }
 PointStream             {return KW_POINTSTREAM;         }
 pixelshader             {return KW_PIXELSHADER;         }
-point                   {return KW_POINT;               }
+point/({WS}|{NEWLINE})+[A-Za-z_] {return KW_POINT;}
+point                   {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
 RasterizerOrderedBuffer           {return KW_RASTERIZERORDEREDBUFFER;            }
 RasterizerOrderedStructuredBuffer {return KW_RASTERIZERORDEREDSTRUCTUREDBUFFER;  }
 RasterizerOrderedTexture1D        {return KW_RASTERIZERORDEREDTEXTURE1D;         }
@@ -184,8 +205,16 @@ TextureCube             {return KW_TEXTURECUBE;         }
 textureCUBE             {return KW_TEXTURECUBE;         }
 TextureCubeArray        {return KW_TEXTURECUBEARRAY;    }
 TriangleStream          {return KW_TRIANGLESTREAM;      }
-triangle                {return KW_TRIANGLE;            }
-triangleadj             {return KW_TRIANGLEADJ;         }
+triangle/({WS}|{NEWLINE})+[A-Za-z_] {return KW_TRIANGLE;}
+triangle                {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
+triangleadj/({WS}|{NEWLINE})+[A-Za-z_] {return KW_TRIANGLEADJ;}
+triangleadj             {
+                            struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+                            return resolve_identifier(ctx, yytext, &yylval->identifier);
+                        }
 true                    {return KW_TRUE;                }
 typedef                 {return KW_TYPEDEF;             }
 unsigned                {return KW_UNSIGNED;            }

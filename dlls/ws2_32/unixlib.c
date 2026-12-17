@@ -693,6 +693,182 @@ static BOOL addrinfo_in_list( const struct WS_addrinfo *list, const struct WS_ad
     return FALSE;
 }
 
+#ifdef WINE_IOS
+/* madeira-bcd: see tools/patch-wine-dns-trace.py. */
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void *objc_autoreleasePoolPush(void);
+extern void  objc_autoreleasePoolPop(void *);
+
+struct madeira_dns_call
+{
+    pthread_mutex_t lock;
+    pthread_cond_t done_cv;
+    int refs, done, ret;
+    char *node, *service;
+    struct addrinfo hints, *result;
+    int has_hints;
+};
+
+static int madeira_dns_real( const char *node, const char *service, const struct addrinfo *hints,
+                             struct addrinfo **res )
+{
+    void *pool = objc_autoreleasePoolPush();
+    int ret = getaddrinfo( node, service, hints, res );
+    objc_autoreleasePoolPop( pool );
+    return ret;
+}
+
+static void madeira_dns_release( struct madeira_dns_call *c )
+{
+    int last;
+    pthread_mutex_lock( &c->lock );
+    last = !--c->refs;
+    pthread_mutex_unlock( &c->lock );
+    if (!last) return;
+    if (c->result) freeaddrinfo( c->result );   /* only when the caller gave up */
+    free( c->node );
+    free( c->service );
+    pthread_cond_destroy( &c->done_cv );
+    pthread_mutex_destroy( &c->lock );
+    free( c );
+}
+
+static void *madeira_dns_thread( void *arg )
+{
+    struct madeira_dns_call *c = arg;
+    struct addrinfo *res = NULL;
+    int ret = madeira_dns_real( c->node, c->service, c->has_hints ? &c->hints : NULL, &res );
+
+    pthread_mutex_lock( &c->lock );
+    c->ret = ret;
+    c->result = ret ? NULL : res;
+    c->done = 1;
+    pthread_cond_signal( &c->done_cv );
+    pthread_mutex_unlock( &c->lock );
+    madeira_dns_release( c );
+    return NULL;
+}
+
+static long madeira_dns_ms_since( const struct timespec *t0 )
+{
+    struct timespec t1;
+    clock_gettime( CLOCK_MONOTONIC, &t1 );
+    return (long)(t1.tv_sec - t0->tv_sec) * 1000 + (t1.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+/* madeira-bcd: dns refuse crash (tools/patch-wine-dns-refuse-crash.py, night round 2026-11-11, Garry's Mod GYG6SG): Valve's crash upload blocked the Dock host's
+ * start for 150 s on a network that drops crash.steampowered.com. env.MADEIRA_DNS_REFUSE_CRASH = 1 answers that exact name with EAI_NONAME at once;
+ * unset, the default below. */
+#include <strings.h>
+static int madeira_dns_refuse_crash( const char *node )
+{
+    static int refuse = -1;
+
+    if (!node || strcasecmp( node, "crash.steampowered.com" )) return 0;
+    if (refuse < 0)
+    {
+        const char *e = getenv( "MADEIRA_DNS_REFUSE_CRASH" );
+        refuse = e && e[0] ? e[0] == '1' : 1;
+    }
+    return refuse;
+}
+
+static int madeira_dns_getaddrinfo( const char *node, const char *service, const struct addrinfo *hints,
+                                    struct addrinfo **res )
+{
+    static int calls, timeout_ms = -1;
+    struct timespec t0;
+    struct addrinfo *ai;
+    int n = __sync_add_and_fetch( &calls, 1 ), ret, count = 0, timed_out = 0;
+    long ms;
+
+    if (timeout_ms < 0)
+    {
+        const char *env = getenv( "MADEIRA_DNS_TIMEOUT_MS" );
+        long v = env ? strtol( env, NULL, 10 ) : 0;
+        timeout_ms = (v >= 100 && v <= 120000) ? (int)v : 0;
+    }
+    if (n <= 400)
+        fprintf( stderr, "[dns] madeira-bcd begin #%d \"%s\" \"%s\" family=%d flags=0x%x type=%d%s\n", n,
+                 node ? node : "(null)", service ? service : "(null)", hints ? hints->ai_family : -1,
+                 hints ? hints->ai_flags : 0, hints ? hints->ai_socktype : 0,
+                 timeout_ms ? " (bounded)" : "" );
+    if (madeira_dns_refuse_crash( node ))   /* madeira-bcd: dns refuse crash */
+    {
+        *res = NULL;
+        fprintf( stderr, "[dns] madeira-bcd refused #%d \"%s\" = EAI_NONAME at once (MADEIRA_DNS_REFUSE_CRASH)\n", n, node );
+        return EAI_NONAME;
+    }
+    clock_gettime( CLOCK_MONOTONIC, &t0 );
+
+    *res = NULL;
+    if (!timeout_ms)
+        ret = madeira_dns_real( node, service, hints, res );
+    else
+    {
+        struct madeira_dns_call *c = calloc( 1, sizeof(*c) );
+        pthread_t thread;
+        pthread_attr_t attr;
+        struct timespec deadline;
+
+        if (!c) return EAI_MEMORY;
+        pthread_mutex_init( &c->lock, NULL );
+        pthread_cond_init( &c->done_cv, NULL );
+        c->refs = 2;
+        c->node = node ? strdup( node ) : NULL;
+        c->service = service ? strdup( service ) : NULL;
+        if (hints) { c->hints = *hints; c->has_hints = 1; }
+        pthread_attr_init( &attr );
+        pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+        if (pthread_create( &thread, &attr, madeira_dns_thread, c ))
+        {
+            pthread_attr_destroy( &attr );
+            c->refs = 1;
+            madeira_dns_release( c );
+            ret = madeira_dns_real( node, service, hints, res );
+        }
+        else
+        {
+            pthread_attr_destroy( &attr );
+            clock_gettime( CLOCK_REALTIME, &deadline );
+            deadline.tv_sec += timeout_ms / 1000;
+            deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000;
+            if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+            pthread_mutex_lock( &c->lock );
+            while (!c->done)
+                if (pthread_cond_timedwait( &c->done_cv, &c->lock, &deadline ) == ETIMEDOUT) break;
+            if (c->done)
+            {
+                ret = c->ret;
+                *res = c->result;
+                c->result = NULL;            /* ours now */
+            }
+            else
+            {
+                ret = EAI_AGAIN;
+                timed_out = 1;
+            }
+            pthread_mutex_unlock( &c->lock );
+            madeira_dns_release( c );
+        }
+    }
+
+    ms = madeira_dns_ms_since( &t0 );
+    for (ai = ret ? NULL : *res; ai; ai = ai->ai_next) count++;
+    if (n <= 400 || ms >= 1000 || timed_out)
+        fprintf( stderr, "[dns] madeira-bcd end #%d \"%s\" = %d after %ld ms (%d result(s))%s\n", n,
+                 node ? node : "(null)", ret, ms, count,
+                 timed_out ? " -- TIMED OUT, EAI_AGAIN to the caller (MADEIRA_DNS_TIMEOUT_MS)" : "" );
+    return ret;
+}
+#endif
+
 static NTSTATUS unix_getaddrinfo( void *args )
 {
 #ifdef HAVE_GETADDRINFO
@@ -750,7 +926,19 @@ static NTSTATUS unix_getaddrinfo( void *args )
         }
     }
 
+#ifdef WINE_IOS
+    /* iOS-Madeira (Steam S0): getaddrinfo() goes through libsystem_info /
+     * mDNSResponder, which autoreleases internal Objective-C objects. On
+     * a Wine worker thread (no autorelease pool in place) those land in
+     * the implicit top-level pool that Apple's pthread_exit TSD cleanup
+     * drains — and it crashes there (objc_release on a stale object).
+     * Bracket the call in our own pool so nothing survives to thread
+     * exit. The returned unix_info is malloc'd (freeaddrinfo), not
+     * autoreleased, so the pop doesn't touch it. */
+    ret = madeira_dns_getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
+#else
     ret = getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
+#endif
     if (ret)
         return addrinfo_err_from_unix( ret );
 
@@ -1075,6 +1263,12 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == ws_unix_funcs_count );
 
 #ifdef _WIN64
+/* iOS-Madeira, WoW64 guest window: in every thunk below
+ * `args` is already a HOST pointer - the WoW64 module converts that one outer
+ * pointer - but every pointer EMBEDDED in the 32-bit block, and every pointer
+ * nested inside those, is still a GUEST address.  ios_wow_host_ptr() is the
+ * +B conversion (NULL-preserving) and ios_wow_guest_ptr32() writes one back;
+ * both are plain ULongToPtr/PtrToUlong off the iOS port. */
 
 typedef ULONG PTR32;
 
@@ -1131,15 +1325,15 @@ static NTSTATUS put_addrinfo32( const struct WS_addrinfo *info, struct WS_addrin
         dst->ai_protocol = src->ai_protocol;
         if (src->ai_canonname)
         {
-            dst->ai_canonname = PtrToUlong( next );
+            dst->ai_canonname = ios_wow_guest_ptr32( next );
             strcpy( next, src->ai_canonname );
             next += strlen(next) + 1;
         }
         dst->ai_addrlen = src->ai_addrlen;
-        dst->ai_addr = PtrToUlong(next);
+        dst->ai_addr = ios_wow_guest_ptr32(next);
         memcpy( next, src->ai_addr, dst->ai_addrlen );
         next += dst->ai_addrlen;
-        if (prev) prev->ai_next = PtrToUlong(dst);
+        if (prev) prev->ai_next = ios_wow_guest_ptr32(dst);
         prev = dst;
         dst = (struct WS_addrinfo32 *)next;
     }
@@ -1180,12 +1374,12 @@ static NTSTATUS put_hostent32( const struct WS_hostent *host, struct WS_hostent3
     addr_list = aliases + alias_count + 1;
     p = (char *)(addr_list + addr_count + 1);
 
-    host32->h_aliases = PtrToUlong( aliases );
-    host32->h_addr_list = PtrToUlong( addr_list );
+    host32->h_aliases = ios_wow_guest_ptr32( aliases );
+    host32->h_addr_list = ios_wow_guest_ptr32( addr_list );
 
     for (i = 0; i < addr_count; ++i)
     {
-        addr_list[i] = PtrToUlong( p );
+        addr_list[i] = ios_wow_guest_ptr32( p );
         memcpy( p, host->h_addr_list[i], host->h_length );
         p += host->h_length;
     }
@@ -1194,12 +1388,12 @@ static NTSTATUS put_hostent32( const struct WS_hostent *host, struct WS_hostent3
     {
         size_t len = strlen( host->h_aliases[i] ) + 1;
 
-        aliases[i] = PtrToUlong( p );
+        aliases[i] = ios_wow_guest_ptr32( p );
         memcpy( p, host->h_aliases[i], len );
         p += len;
     }
 
-    host32->h_name = PtrToUlong( p );
+    host32->h_name = ios_wow_guest_ptr32( p );
     strcpy( p, host->h_name );
     return STATUS_SUCCESS;
 }
@@ -1220,16 +1414,16 @@ static NTSTATUS wow64_unix_getaddrinfo( void *args )
     struct WS_addrinfo hints;
     struct getaddrinfo_params params =
     {
-        ULongToPtr( params32->node ),
-        ULongToPtr( params32->service ),
+        ios_wow_host_ptr( params32->node ),
+        ios_wow_host_ptr( params32->service ),
         NULL,
         NULL,
-        ULongToPtr(params32->size)
+        ios_wow_host_ptr(params32->size)
     };
 
     if (params32->hints)
     {
-        const struct WS_addrinfo32 *hints32 = ULongToPtr(params32->hints);
+        const struct WS_addrinfo32 *hints32 = ios_wow_host_ptr(params32->hints);
         hints.ai_flags    = hints32->ai_flags;
         hints.ai_family   = hints32->ai_family;
         hints.ai_socktype = hints32->ai_socktype;
@@ -1239,7 +1433,7 @@ static NTSTATUS wow64_unix_getaddrinfo( void *args )
 
     if (!(params.info = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_getaddrinfo( &params );
-    if (!status) put_addrinfo32( params.info, ULongToPtr(params32->info), ULongToPtr(params32->size) );
+    if (!status) put_addrinfo32( params.info, ios_wow_host_ptr(params32->info), ios_wow_host_ptr(params32->size) );
     free( params.info );
     return status;
 }
@@ -1259,17 +1453,17 @@ static NTSTATUS wow64_unix_gethostbyaddr( void *args )
     NTSTATUS status;
     struct gethostbyaddr_params params =
     {
-        ULongToPtr( params32->addr ),
+        ios_wow_host_ptr( params32->addr ),
         params32->len,
         params32->family,
         NULL,
-        ULongToPtr(params32->size)
+        ios_wow_host_ptr(params32->size)
     };
 
     if (!(params.host = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_gethostbyaddr( &params );
     if (!status)
-        status = put_hostent32( params.host, ULongToPtr(params32->host), ULongToPtr(params32->size) );
+        status = put_hostent32( params.host, ios_wow_host_ptr(params32->host), ios_wow_host_ptr(params32->size) );
     free( params.host );
     return status;
 }
@@ -1287,15 +1481,15 @@ static NTSTATUS wow64_unix_gethostbyname( void *args )
     NTSTATUS status;
     struct gethostbyname_params params =
     {
-        ULongToPtr( params32->name ),
+        ios_wow_host_ptr( params32->name ),
         NULL,
-        ULongToPtr(params32->size)
+        ios_wow_host_ptr(params32->size)
     };
 
     if (!(params.host = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_gethostbyname( &params );
     if (!status)
-        status = put_hostent32( params.host, ULongToPtr(params32->host), ULongToPtr(params32->size) );
+        status = put_hostent32( params.host, ios_wow_host_ptr(params32->host), ios_wow_host_ptr(params32->size) );
     free( params.host );
     return status;
 }
@@ -1309,7 +1503,7 @@ static NTSTATUS wow64_unix_gethostname( void *args )
         unsigned int size;
     } const *params32 = args;
 
-    struct gethostname_params params = { ULongToPtr(params32->name), params32->size };
+    struct gethostname_params params = { ios_wow_host_ptr(params32->name), params32->size };
 
     if (!unix_gethostname( &params )) return 0;
     return errno_from_unix( errno );
@@ -1331,11 +1525,11 @@ static NTSTATUS wow64_unix_getnameinfo( void *args )
 
     struct getnameinfo_params params =
     {
-        ULongToPtr( params32->addr ),
+        ios_wow_host_ptr( params32->addr ),
         params32->addr_len,
-        ULongToPtr( params32->host ),
+        ios_wow_host_ptr( params32->host ),
         params32->host_len,
-        ULongToPtr( params32->serv ),
+        ios_wow_host_ptr( params32->serv ),
         params32->serv_len,
         params32->flags
     };

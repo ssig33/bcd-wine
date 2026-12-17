@@ -27,6 +27,16 @@
 #include "dinputd.h"
 #include "wine/list.h"
 
+/* madeira-bcd: dinput-cdecl-callbacks-v1 (tools/patch-wine-dinput-cdecl-callbacks.py, round 669): a program's callback is called through a
+ * frame, so a cdecl callback cannot unbalance the stack (enum_callback_wrapper is defined in dinput.c). */
+#if defined __i386__ && (defined __GNUC__ || defined _MSC_VER)
+extern BOOL enum_callback_wrapper( void *callback, const void *instance, void *ref );
+extern BOOL enum_callback_wrapper5( void *callback, const void *a, const void *b, DWORD c, DWORD d, void *ref );
+#else
+#define enum_callback_wrapper(callback, instance, ref) (callback)((instance), (ref))
+#define enum_callback_wrapper5(callback, a, b, c, d, ref) (callback)((a), (b), (c), (d), (ref))
+#endif
+
 extern HINSTANCE DINPUT_instance;
 
 struct dinput
@@ -56,8 +66,12 @@ extern HRESULT keyboard_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW 
 extern HRESULT keyboard_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
 extern HRESULT hid_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
 extern HRESULT hid_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
-extern HRESULT hid_joystick_refresh_devices(void);
-extern void hid_joystick_cleanup_devices(void);
+/* Madeira (ml760): the host gamepad slot as a joystick, for prefixes with no
+ * winebus.sys/HID under DirectInput. joystick_ios.c; enumerates nothing when
+ * win32u does not publish a pad, which is also the stock-Wine answer. */
+extern HRESULT ios_joystick_enum_device( DWORD type, DWORD flags, DIDEVICEINSTANCEW *instance, DWORD version, int index );
+extern HRESULT ios_joystick_create_device( struct dinput *dinput, const GUID *guid, IDirectInputDevice8W **out );
+extern const GUID ios_joystick_guid;
 
 struct DevicePlayer {
     GUID instance_guid;

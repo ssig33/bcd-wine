@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for Vulkan on Wine 12 RC2 and iOS. */
 /*
  * Vulkan display driver loading
  *
@@ -26,6 +27,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "ntstatus.h"
@@ -62,7 +64,7 @@ static const UINT EXTERNAL_FENCE_WIN32_BITS = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQ
 
 static BOOL use_external_memory(void)
 {
-    return zero_bits != 0;
+    return caller_zero_bits() != 0;
 }
 
 struct mempool
@@ -120,6 +122,7 @@ struct device_memory
     struct vulkan_device_memory obj;
     VkDeviceSize size;
     void *vm_map;
+    void *host_alloc; /* madeira-bcd: allocate_external_host_memory's allocation (a 32-bit program's mapping), freed with the memory */
 
     D3DKMT_HANDLE local;
     D3DKMT_HANDLE global;
@@ -191,8 +194,13 @@ static struct fence *fence_from_handle( VkFence handle )
     return CONTAINING_RECORD( obj, struct fence, obj );
 }
 
+/* madeira-bcd (Vulkan for 32-bit programs): *host_alloc receives the allocation the host memory was imported from, or NULL when
+ * nothing was imported; the caller owns it (win32u_vkFreeMemory, or the failure path of win32u_vkAllocateMemory). Upstream
+ * (11.4 to 11.20) kept the pointer in a local only, so the caller's address space lost the range for good with every freed or
+ * failed allocation: a 32-bit program has 2 to 4 GB of it. The size is rounded to the import alignment before it is allocated,
+ * so the whole imported range is committed whatever the host's page size (16 KB on iOS, 4 KB pages in Windows terms). */
 static VkResult allocate_external_host_memory( struct vulkan_device *device, VkMemoryAllocateInfo *alloc_info, uint32_t mem_flags,
-                                               VkImportMemoryHostPointerInfoEXT *import_info )
+                                               VkImportMemoryHostPointerInfoEXT *import_info, void **host_alloc )
 {
     struct vulkan_physical_device *physical_device = device->physical_device;
     VkMemoryHostPointerPropertiesEXT props =
@@ -200,15 +208,20 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
     };
     uint32_t i, align = physical_device->external_memory_align - 1;
-    SIZE_T alloc_size = alloc_info->allocationSize;
+    SIZE_T alloc_size = ((SIZE_T)alloc_info->allocationSize + align) & ~(SIZE_T)align;
     static int once;
     void *mapping = NULL;
     VkResult res;
 
+    *host_alloc = NULL;
     if (!once++) FIXME( "Using VK_EXT_external_memory_host\n" );
 
-    if (NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, zero_bits, &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
+    if (NtAllocateVirtualMemory( GetCurrentProcess(), &mapping, caller_zero_bits(), &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
     {
+        static int logged;
+        if (!logged++)
+            ERR( "[winios-vk] no room in the 32-bit program's address space for a Vulkan allocation of %s bytes (host-visible "
+                 "memory is placed inside it): vkAllocateMemory fails\n", wine_dbgstr_longlong( alloc_info->allocationSize ) );
         ERR( "NtAllocateVirtualMemory failed\n" );
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -217,6 +230,8 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
                                                               mapping, &props )))
     {
         ERR( "vkGetMemoryHostPointerPropertiesEXT failed: %d\n", res );
+        alloc_size = 0;
+        NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
         return res;
     }
 
@@ -238,6 +253,7 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
             FIXME( "Not found compatible memory type\n" );
             alloc_size = 0;
             NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
+            mapping = NULL;
         }
     }
 
@@ -249,6 +265,7 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
         import_info->pNext = alloc_info->pNext;
         alloc_info->pNext = import_info;
         alloc_info->allocationSize = (alloc_info->allocationSize + align) & ~align;
+        *host_alloc = mapping;
     }
 
     return VK_SUCCESS;
@@ -502,36 +519,39 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
     }
     physical_device->extensions = extensions;
 
-    if (zero_bits && physical_device->extensions.has_VK_EXT_map_memory_placed && physical_device->extensions.has_VK_KHR_map_memory2)
+    if (caller_zero_bits() && physical_device->extensions.has_VK_EXT_map_memory_placed && physical_device->extensions.has_VK_KHR_map_memory2)
     {
         VkPhysicalDeviceMapMemoryPlacedFeaturesEXT map_placed_feature = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &map_placed_feature};
 
-        instance->p_vkGetPhysicalDeviceFeatures2KHR( host_physical_device, &features );
+        if (instance->p_vkGetPhysicalDeviceFeatures2KHR) instance->p_vkGetPhysicalDeviceFeatures2KHR( host_physical_device, &features );
+        else if (instance->p_vkGetPhysicalDeviceFeatures2) instance->p_vkGetPhysicalDeviceFeatures2( host_physical_device, &features );
         if (map_placed_feature.memoryMapPlaced && map_placed_feature.memoryUnmapReserve)
         {
             VkPhysicalDeviceMapMemoryPlacedPropertiesEXT map_placed_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
             VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext = &map_placed_props};
 
-            instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
+            if (instance->p_vkGetPhysicalDeviceProperties2) instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
+            else if (instance->p_vkGetPhysicalDeviceProperties2KHR) instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
             physical_device->map_placed_align = map_placed_props.minPlacedMemoryMapAlignment;
             TRACE( "Using placed map with alignment %u\n", physical_device->map_placed_align );
         }
     }
 
-    if (zero_bits && physical_device->extensions.has_VK_EXT_external_memory_host && !physical_device->map_placed_align)
+    if (caller_zero_bits() && physical_device->extensions.has_VK_EXT_external_memory_host && !physical_device->map_placed_align)
     {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_mem_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host_mem_props};
 
-        instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
+        if (instance->p_vkGetPhysicalDeviceProperties2KHR) instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
+        else if (instance->p_vkGetPhysicalDeviceProperties2) instance->p_vkGetPhysicalDeviceProperties2( host_physical_device, &props );
         physical_device->external_memory_align = host_mem_props.minImportedHostPointerAlignment;
         if (physical_device->external_memory_align) WARN( "Not using VK_EXT_external_memory_host for memory mapping\n" );
         else TRACE( "Using VK_EXT_external_memory_host for memory mapping with alignment: %u\n", physical_device->external_memory_align );
     }
 
     driver_funcs->p_map_device_extensions( &extensions );
-    if (extensions.has_VK_KHR_external_memory_win32 && zero_bits && !physical_device->map_placed_align)
+    if (extensions.has_VK_KHR_external_memory_win32 && caller_zero_bits() && !physical_device->map_placed_align)
     {
         WARN( "Cannot export WOW64 memory without VK_EXT_map_memory_placed\n" );
         extensions.has_VK_KHR_external_memory_win32 = 0;
@@ -783,6 +803,21 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
         TRACE( "Driver version: %#x.\n", properties.driverVersion );
     }
 
+#ifdef WINE_IOS
+    /* madeira-bcd (Vulkan for 32-bit programs): host-visible memory must be mapped inside the 32-bit program's address space,
+     * through VK_EXT_map_memory_placed or VK_EXT_external_memory_host (init_physical_device). A host with neither would hand
+     * out mappings the program cannot address: every vkMapMemory would fail later. Refuse the device here, by name. */
+    if (caller_zero_bits() && !physical_device->map_placed_align && !physical_device->external_memory_align)
+    {
+        VkPhysicalDeviceProperties properties = {0};
+        instance->p_vkGetPhysicalDeviceProperties( physical_device->host.physical_device, &properties );
+        ERR( "[winios-vk] Vulkan for a 32-bit program is refused on %s: the Vulkan library has neither VK_EXT_map_memory_placed "
+             "nor VK_EXT_external_memory_host (with VK_KHR_external_memory), so no memory could be mapped into the program's "
+             "address space; vkCreateDevice returns VK_ERROR_FEATURE_NOT_PRESENT\n", debugstr_a(properties.deviceName) );
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+#endif
+
     /* We need to cache all queues within the device as each requires wrapping since queues are dispatchable objects. */
     for (queue_count = 0, i = 0; i < create_info->queueCreateInfoCount; i++) queue_count += create_info->pQueueCreateInfos[i].queueCount;
 
@@ -924,7 +959,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     struct device_memory *memory;
     BOOL nt_shared = FALSE;
     uint32_t mem_flags;
-    void *mapping = NULL;
+    void *mapping = NULL, *host_alloc = NULL;
     VkResult res;
 
     for (next = &prev->pNext; *next; prev = *next, next = &(*next)->pNext)
@@ -966,10 +1001,18 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     /* For host visible memory, we try to use VK_EXT_external_memory_host on wow64 to ensure that mapped pointer is 32-bit. */
     mem_flags = physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
     if (physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !pointer_info &&
-        (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )))
+        (res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info, &host_alloc )))
         return res;
 
-    if (!(memory = calloc( 1, sizeof(*memory) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!(memory = calloc( 1, sizeof(*memory) )))
+    {
+        if (host_alloc)
+        {
+            SIZE_T alloc_size = 0;
+            NtFreeVirtualMemory( GetCurrentProcess(), &host_alloc, &alloc_size, MEM_RELEASE );
+        }
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
 
     if (import_win32)
     {
@@ -1062,6 +1105,7 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     vulkan_object_init( &memory->obj.obj, host_device_memory );
     memory->size = alloc_info->allocationSize;
     memory->vm_map = mapping;
+    memory->host_alloc = host_alloc;
     instance->p_insert_object( instance, &memory->obj.obj );
 
     *ret = memory->obj.client.device_memory;
@@ -1070,6 +1114,11 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
 failed:
     WARN( "Failed to allocate memory, res %d\n", res );
     if (host_device_memory) device->p_vkFreeMemory( device->host.device, host_device_memory, NULL );
+    if (host_alloc)
+    {
+        SIZE_T alloc_size = 0;
+        NtFreeVirtualMemory( GetCurrentProcess(), &host_alloc, &alloc_size, MEM_RELEASE );
+    }
     if (memory->semaphore) device->p_vkDestroySemaphore( device->host.device, memory->semaphore, NULL );
     d3dkmt_destroy_resource( memory->local );
     d3dkmt_destroy_mutex( memory->mutex );
@@ -1106,6 +1155,12 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
     {
         SIZE_T alloc_size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), &memory->vm_map, &alloc_size, MEM_RELEASE );
+    }
+    if (memory->host_alloc)
+    {
+        /* after the host has let go of the import (p_vkFreeMemory above) */
+        SIZE_T alloc_size = 0;
+        NtFreeVirtualMemory( GetCurrentProcess(), &memory->host_alloc, &alloc_size, MEM_RELEASE );
     }
 
     if (memory->semaphore) device->p_vkDestroySemaphore( device->host.device, memory->semaphore, NULL );
@@ -1194,7 +1249,7 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
         info.size = VK_WHOLE_SIZE;
         info.flags |= VK_MEMORY_MAP_PLACED_BIT_EXT;
 
-        if (NtAllocateVirtualMemory( GetCurrentProcess(), &placed_info.pPlacedAddress, zero_bits,
+        if (NtAllocateVirtualMemory( GetCurrentProcess(), &placed_info.pPlacedAddress, caller_zero_bits(),
                                      &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
         {
             ERR( "NtAllocateVirtualMemory failed\n" );
@@ -1225,8 +1280,16 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
     }
 
 #ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && (UINT_PTR)*data >> 32)
+    /* madeira-bcd (Vulkan for 32-bit programs): "fits a 32-bit pointer" means "lies in the caller's guest window" on iOS, where a
+     * 32-bit program's address `a` is host address B + a. The pointer is taken to the program's 32-bit number and back
+     * (wine/unixlib.h): it comes back unchanged only when it lies in the window. Where guest and host addresses are the same
+     * number the two helpers are PtrToUlong and ULongToPtr, and this is upstream's "below 4 GB" test. */
+    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && ios_wow_host_ptr( ios_wow_guest_ptr32( *data ) ) != *data)
     {
+        static int logged;
+        if (!logged++)
+            ERR( "[winios-vk] a mapping at %p is outside the 32-bit program's address space: vkMapMemory fails (the memory "
+                 "was not allocated through VK_EXT_external_memory_host or VK_EXT_map_memory_placed)\n", *data );
         FIXME( "returned mapping %p does not fit 32-bit pointer\n", *data );
         device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );
         *data = NULL;
@@ -2042,6 +2105,25 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
     return res;
 }
 
+/* The host surface can measure its size in other units than the client rect (an iOS CAMetalLayer
+ * reports points), so the host may call a swapchain suboptimal although it matches the window's
+ * client rect. The application cannot fix that: a new swapchain gets the same size and the same
+ * result, and recreating it on every frame costs the whole frame. When the swapchain matches the
+ * client rect, such a host VK_SUBOPTIMAL_KHR is reported as VK_SUCCESS. The client rect check
+ * below still reports real resizes. MADEIRA_VK_HOST_SUBOPTIMAL=1 passes it through again. */
+static BOOL ignore_host_suboptimal(void)
+{
+    static int ignore = -1;
+    if (ignore < 0)
+    {
+        const char *env = getenv( "MADEIRA_VK_HOST_SUBOPTIMAL" );
+        ignore = !(env && *env == '1');
+        ERR( "[winios-vk] ml1390 host VK_SUBOPTIMAL_KHR for a swapchain that matches its client rect is %s"
+             " (MADEIRA_VK_HOST_SUBOPTIMAL=1 passes it through)\n", ignore ? "reported as VK_SUCCESS" : "passed through" );
+    }
+    return ignore;
+}
+
 static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
 {
     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
@@ -2049,6 +2131,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
     struct vulkan_device *device = queue->device;
     const VkSwapchainKHR *client_swapchains;
+    BOOL host_suboptimal_ignored = FALSE, suboptimal_kept = FALSE;
     VkResult res;
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
@@ -2080,7 +2163,14 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         client_surface_update( surface->client );
     }
 
+    madeira_vk_fps_cap_pace();   /* madeira-bcd fps cap (Vulkan) (tools/patch-wine-vulkan-fps-cap.py): the app's frame-rate limit */
     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+    if (res >= VK_SUCCESS)
+    {   /* madeira-bcd frame ring (Vulkan) (tools/patch-wine-vulkan-frame-ring.py): when this present happened, for the HUD and the session summary */
+        extern void bcd_frame_ring_push(void) __attribute__((weak_import));
+        if (bcd_frame_ring_push)
+            bcd_frame_ring_push();
+    }
 
     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
     {
@@ -2098,16 +2188,27 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
             if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
             if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
         }
+        else if (swapchain_res == VK_SUBOPTIMAL_KHR && extents_equals( &swapchain->extents, &client_rect ) &&
+                 ignore_host_suboptimal())
+        {
+            if (present_info->pResults) present_info->pResults[i] = VK_SUCCESS;
+            host_suboptimal_ignored = TRUE;
+        }
         else if (swapchain_res)
+        {
             WARN( "Present returned status %d for swapchain %p\n", swapchain_res, swapchain );
+            if (swapchain_res == VK_SUBOPTIMAL_KHR) suboptimal_kept = TRUE;
+        }
         else if (!extents_equals( &swapchain->extents, &client_rect ))
         {
             WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
                   swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
             if (present_info->pResults) present_info->pResults[i] = VK_SUBOPTIMAL_KHR;
             if (!res) res = VK_SUBOPTIMAL_KHR;
+            suboptimal_kept = TRUE;
         }
     }
+    if (res == VK_SUBOPTIMAL_KHR && host_suboptimal_ignored && !suboptimal_kept) res = VK_SUCCESS;
 
     if (swapchains != swapchains_buffer) free( swapchains );
 

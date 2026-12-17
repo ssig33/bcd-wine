@@ -22,6 +22,7 @@
 #pragma makedep unix
 #endif
 
+#include <unistd.h>   /* iOS-Madeira ml508 */
 #include <assert.h>
 
 #include "ntgdi_private.h"
@@ -992,6 +993,100 @@ DWORD dibdrv_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
                        const struct gdi_image_bits *bits, struct bitblt_coords *src,
                        struct bitblt_coords *dst, DWORD rop )
 {
+    /* iOS-Madeira ml508: the real pixel-landing choke point.
+     *
+     * ml506/ml507 eliminated FOUR entry points — NtGdiBitBlt, StretchBlt,
+     * StretchDIBits and SetDIBitsToDevice never carry a window-sized paint
+     * for the CEF window (only 480x400 VGUI sprites and 32x32 icons). So
+     * probing NtGdi entries one at a time is the wrong strategy: this is
+     * where EVERY GDI path deposits image data into a DIB, whichever entry
+     * it came through.
+     *
+     * The surface shows a panel written at a constant wrong offset
+     * (~-550,-97) with its true location left black, and the halo moving
+     * independently of the QR it surrounds — a per-draw-op destination
+     * error. dst->visrect is that destination. Logging src alongside it
+     * shows whether the offset is introduced here or arrives already wrong. */
+    /* ml514: arm the source-bitmap watch on Chromium's full-window paint.
+     * `bits->ptr` is the buffer Chromium composited into and hands us — the
+     * one that already carries the displaced panel. Watching it names the
+     * GUEST code that wrote each region. Only the big paint qualifies; the
+     * watch itself is one-shot and env-gated (MADEIRA_SRCWATCH). */
+    if (dst && bits && bits->ptr && dst->visrect.right - dst->visrect.left >= 640
+        && dst->visrect.bottom - dst->visrect.top >= 400)
+    {
+        /* ml536: DUMP CHROMIUM'S SOURCE BITMAP ITSELF.
+         *
+         * This settles a question that has been circular since the start. The
+         * compositor was "exonerated" on the grounds that surfdump matches what
+         * is displayed — but winios_surface_present and winios_dump_surface_png
+         * take the SAME stride from the SAME caller, so they agree whether or not
+         * that stride is right. Nothing has ever compared Chromium's INPUT to our
+         * OUTPUT.
+         *
+         * ml535 makes the comparison worth making: every writer into this buffer
+         * used a correct, self-consistent geometry (stride 0xaf0=2800 across all
+         * three, destinations matching their own row/col arithmetic). If Chromium
+         * fills the bitmap correctly and the screen is still wrong, the defect is
+         * downstream — in this blit or in our present path — and that is OURS.
+         *
+         *   src PNG corrupted, surface PNG corrupted  => Chromium computed it wrong
+         *   src PNG CLEAN,     surface PNG corrupted  => the blit/present is wrong
+         *
+         * One variable, one comparison, no runs wasted on either answer. */
+        {
+            extern void winios_dump_srcbits( const void *bits, int w, int h, int stride )
+                __attribute__((weak));
+            if (winios_dump_srcbits)
+                winios_dump_srcbits( bits->ptr,
+                                     dst->visrect.right - dst->visrect.left,
+                                     dst->visrect.bottom - dst->visrect.top,
+                                     (dst->visrect.right - dst->visrect.left) * 4 );
+        }
+
+        /* ml548: hand srcwatch the image geometry so it can (a) restrict the
+         * watch to a row band via MADEIRA_SRCWATCH_ROWS and (b) report faults as
+         * (x,y,tile_col) instead of raw byte offsets. Falls back to the whole
+         * buffer when the env var is unset. */
+        extern void ios_srcwatch_arm_geom( const void *bits, unsigned long len,
+                                           unsigned w, unsigned h, unsigned stride )
+            __attribute__((weak));
+        if (ios_srcwatch_arm_geom)
+        {
+            unsigned gw = dst->visrect.right - dst->visrect.left;
+            unsigned gh = dst->visrect.bottom - dst->visrect.top;
+            ios_srcwatch_arm_geom( bits->ptr,
+                                   (unsigned long)info->bmiHeader.biSizeImage ?
+                                       (unsigned long)info->bmiHeader.biSizeImage :
+                                       (unsigned long)gw * gh * 4,
+                                   gw, gh, gw * 4 );
+        }
+        else {
+        extern void ios_srcwatch_arm( const void *bits, unsigned long len );
+        ios_srcwatch_arm( bits->ptr,
+                          (unsigned long)info->bmiHeader.biSizeImage ?
+                              (unsigned long)info->bmiHeader.biSizeImage :
+                              (unsigned long)((dst->visrect.right - dst->visrect.left) * 4 *
+                                              (dst->visrect.bottom - dst->visrect.top)) );
+        }
+    }
+
+    if (dst && src && dst->visrect.right - dst->visrect.left >= 24)
+    {
+        static unsigned n_put;
+        unsigned n = ++n_put;
+        if (n <= 400 || (n % 512) == 0)
+            dprintf( 2, "[put-image] #%u SRC vis={%d,%d,%d,%d} %dx%d  DST vis={%d,%d,%d,%d} %dx%d"
+                     "  rop=%08x%s rev=ml508\n", n,
+                     (int)src->visrect.left, (int)src->visrect.top,
+                     (int)src->visrect.right, (int)src->visrect.bottom, src->width, src->height,
+                     (int)dst->visrect.left, (int)dst->visrect.top,
+                     (int)dst->visrect.right, (int)dst->visrect.bottom, dst->width, dst->height,
+                     (unsigned)rop,
+                     (src->visrect.left != dst->visrect.left ||
+                      src->visrect.top  != dst->visrect.top) ? "  <<< OFFSET" : "" );
+    }
+
     DC *dc = get_physdev_dc( dev );
     struct clipped_rects clipped_rects;
     DWORD ret = ERROR_SUCCESS;

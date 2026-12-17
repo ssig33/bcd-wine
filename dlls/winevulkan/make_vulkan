@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by BCD on 2026-12-16 for the iOS guest window.
 # Wine Vulkan generator
 #
 # Copyright 2017-2018 Roderick Colenbrander
@@ -1192,6 +1193,17 @@ class VkVariable(object):
 
         return self.is_pointer() or self.is_pointer_size() or self.is_static_array()
 
+    def wow64_pointee_is_number(self):
+        """ madeira-bcd (Vulkan for 32-bit programs): the type is a pointer-sized NUMBER (a window, module
+        or kernel handle, a function address the unix side never calls), not an address the unix side
+        reads. On iOS a 32-bit program lives in a guest window (wine/unixlib.h, ios_wow_host_ptr): an
+        address gets the window's base added, a number must not. """
+        return self.type_name in ["HWND", "HINSTANCE", "HANDLE"] or self.type_name.startswith("PFN")
+
+    def is_wow64_number(self):
+        """ madeira-bcd: this variable itself is such a number (not a pointer to one). """
+        return not self.is_pointer() and not self.is_static_array() and self.wow64_pointee_is_number()
+
     def value(self, prefix, conv, deref=False):
         if not conv or not self.needs_ptr32_type() or (not self.is_pointer() and self.type_name == "size_t"):
             return prefix + self.name
@@ -1217,7 +1229,8 @@ class VkVariable(object):
         else:
             ptr = ""
 
-        return f"{ptr}({cast_type})UlongToPtr({prefix}{self.name})"
+        to_host = "UlongToPtr" if self.is_wow64_number() else "ios_wow_host_ptr"
+        return f"{ptr}({cast_type}){to_host}({prefix}{self.name})"
 
 
 class VkMember(VkVariable):
@@ -1374,9 +1387,9 @@ class VkMember(VkVariable):
             bytes_count = " * ".join(self.array_lens + [f"sizeof({self.type_name})"])
             return "memcpy({0}{1}, {2}{1}, {3});\n".format(output, self.name, input, bytes_count)
         elif conv and direction == Direction.OUTPUT and self.is_pointer():
-            return "{0}{1} = PtrToUlong({2}{1});\n".format(output, self.name, input)
+            return "{0}{1} = ios_wow_guest_ptr32({2}{1});\n".format(output, self.name, input)
         elif conv and direction == Direction.INPUT and self.is_pointer():
-            return "{0}{1} = UlongToPtr({2}{1});\n".format(output, self.name, input)
+            return "{0}{1} = ios_wow_host_ptr({2}{1});\n".format(output, self.name, input)
         elif direction == Direction.INPUT:
             return "{0}{1} = {2};\n".format(output, self.name, self.value(input, conv))
         else:
@@ -1604,7 +1617,8 @@ class Parameter(VkVariable):
                 return f"    {convert.name}({ctx_param}{value}, &{self.name}_host);\n"
 
             elif self.is_pointer_size() and self.type_name != "size_t":
-                return "    {0}_host = UlongToPtr(*{1});\n".format(self.name, self.value(prefix, conv))
+                to_host = "UlongToPtr" if self.wow64_pointee_is_number() else "ios_wow_host_ptr"
+                return "    {0}_host = {2}(*{1});\n".format(self.name, self.value(prefix, conv), to_host)
             else:
                 return "    {0}_host = *{1};\n".format(self.name, self.value(prefix, conv))
         else:
@@ -1624,7 +1638,8 @@ class Parameter(VkVariable):
                 return f"    {convert.name}({ref_part}{self.name}_host, {value});\n"
 
             elif self.is_pointer_size() and self.type_name != "size_t":
-                return "    *{0} = PtrToUlong({1}_host);\n".format(self.value(prefix, conv), self.name)
+                to_guest = "PtrToUlong" if self.wow64_pointee_is_number() else "ios_wow_guest_ptr32"
+                return "    *{0} = {2}({1}_host);\n".format(self.value(prefix, conv), self.name, to_guest)
             else:
                 return "    *{0} = {1}_host;\n".format(self.value(prefix, conv), self.name)
 
@@ -2088,7 +2103,7 @@ class StructConversionFunction(object):
 
         if needs_extensions:
             if self.conv and self.direction == Direction.INPUT:
-                body += f"\n    for (in_header = UlongToPtr(in->{self.operand.chain_next.name}); in_header; in_header = UlongToPtr(in_header->{self.operand.chain_next.name}))\n"
+                body += f"\n    for (in_header = ios_wow_host_ptr(in->{self.operand.chain_next.name}); in_header; in_header = ios_wow_host_ptr(in_header->{self.operand.chain_next.name}))\n"
             else:
                 body += f"\n    for (in_header = (void *)in->{self.operand.chain_next.name}; in_header; in_header = (void *)in_header->{self.operand.chain_next.name})\n"
             body += "    {\n"
@@ -2257,7 +2272,7 @@ class ArrayConversionFunction(object):
 
                 convert = StructConversionFunction(struct, self.direction, self.conv, self.unwrap, is_const)
                 ctx = "ctx, " if self.direction == Direction.INPUT and struct.needs_alloc(self.conv, self.unwrap) else ""
-                inp = f"({win_type} *)UlongToPtr(in[i])" if self.conv else "in[i]"
+                inp = f"({win_type} *)ios_wow_host_ptr(in[i])" if self.conv else "in[i]"
 
                 if not pointer_array:
                     conversions.append(convert)
@@ -2273,7 +2288,7 @@ class ArrayConversionFunction(object):
                     body += u"        else\n"
                     body += u"            out[i] = NULL;\n"
                 else:
-                    body += u"        out[i] = UlongToPtr(in[i]);\n"
+                    body += u"        out[i] = ios_wow_host_ptr(in[i]);\n"
 
             elif self.array.is_handle():
                 if pointer_array:
@@ -2282,9 +2297,9 @@ class ArrayConversionFunction(object):
                 if not self.conv or not handle.is_dispatchable():
                     input = "in[i]"
                 elif self.direction == Direction.INPUT:
-                    input = "UlongToPtr(in[i])"
+                    input = "ios_wow_host_ptr(in[i])"
                 else:
-                    input = "PtrToUlong(in[i])"
+                    input = "ios_wow_guest_ptr32(in[i])"
 
                 if self.unwrap == Unwrap.NONE or not handle.is_wrapped():
                     body += "        out[i] = {0};\n".format(input)
@@ -2294,9 +2309,9 @@ class ArrayConversionFunction(object):
                     LOGGER.warning("Unhandled handle output conversion")
             elif pointer_array:
                 if self.direction == Direction.INPUT:
-                    body += "        out[i] = UlongToPtr(in[i]);\n"
+                    body += "        out[i] = ios_wow_host_ptr(in[i]);\n"
                 else:
-                    body += "        out[i] = PtrToUlong(in[i]);\n"
+                    body += "        out[i] = ios_wow_guest_ptr32(in[i]);\n"
             else:
                 body += "        out[i] = in[i];\n"
 
@@ -2365,6 +2380,7 @@ class Generator(object):
         f.write("\n" if spec_file else " */\n\n")
 
     def generate_thunks_c(self, f):
+        f.write('/* Modified by BCD on 2026-12-16 for Vulkan on Wine 12 RC2 and iOS. */\n')
         self._generate_copyright(f)
 
         f.write("#if 0\n")
@@ -2422,7 +2438,7 @@ class Generator(object):
             f.write("    case {}:\n".format(handle.object_type))
             if handle.is_dispatchable():
                 f.write("        return (uint64_t) (uintptr_t) ")
-                f.write(handle.host_handle("(({}) (uintptr_t) handle)".format(handle.name)))
+                f.write(handle.host_handle("(({}) wine_vk_client_ptr(handle))".format(handle.name)))
             else:
                 f.write("        return (uint64_t) ")
                 f.write(handle.host_handle("handle"))

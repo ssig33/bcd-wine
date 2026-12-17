@@ -87,6 +87,41 @@ static inline void msvcrt_free_tls_mem(void)
 /*********************************************************************
  *                  Init
  */
+
+#ifdef __arm64ec__
+/* madeira-bcd: see tools/patch-wine-msvcrt-datasync.py. */
+static void madeira_sync_data_exports( HINSTANCE pe_image )
+{
+    extern IMAGE_DOS_HEADER __ImageBase;
+    char *live = (char *)&__ImageBase;   /* PC-relative: the copy this code runs from */
+    char *pe = (char *)pe_image;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_SECTION_HEADER *sec;
+    unsigned int i;
+
+    if (live == pe) return;
+    nt = (IMAGE_NT_HEADERS *)(pe + ((IMAGE_DOS_HEADER *)pe)->e_lfanew);
+    sec = IMAGE_FIRST_SECTION( nt );
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        DWORD size = sec[i].Misc.VirtualSize;
+        char *dst = pe + sec[i].VirtualAddress;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!size || (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+            !(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+        /* No VirtualProtect: on a pool-copied image Madeira's protect path
+         * syncs the PE side INTO the running copy, which would first wipe
+         * everything this DllMain just initialised (build 151: msvcr80's
+         * lock table, then _lock recursing into a stack overflow). Copy only
+         * while every page is already writable. */
+        if (!VirtualQuery( dst, &mbi, sizeof(mbi) ) ||
+            !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) ||
+            (char *)mbi.BaseAddress + mbi.RegionSize < dst + size) continue;
+        memcpy( dst, live + sec[i].VirtualAddress, size );
+    }
+}
+#endif
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
   TRACE("(%p, %s, %p) pid(%lx), tid(%lx), tls(%lu)\n",
@@ -98,14 +133,17 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
   {
   case DLL_PROCESS_ATTACH:
     msvcrt_init_exception(hinstDLL);
-    if(!msvcrt_init_heap())
+    if(!msvcrt_init_heap()) {
+        ERR("msvcrt: HeapCreate failed, error %lu\n", GetLastError());   /* madeira-bcd: msvcrt init diag */
         return FALSE;
+    }
     if(!msvcrt_init_tls()) {
       msvcrt_destroy_heap();
       return FALSE;
     }
     msvcrt_init_mt_locks();
     if(!msvcrt_init_locale()) {
+        ERR("msvcrt: _create_locale(\"C\") failed, ACP %u OEMCP %u error %lu\n", GetACP(), GetOEMCP(), GetLastError());   /* madeira-bcd: msvcrt init diag */
         msvcrt_free_locks();
         msvcrt_free_tls_mem();
         msvcrt_destroy_heap();
@@ -134,6 +172,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
     _set_printf_count_output(0);
 #endif
     msvcrt_init_clock();
+#ifdef __arm64ec__
+    madeira_sync_data_exports( hinstDLL );
+#endif
     TRACE("finished process init\n");
     break;
   case DLL_PROCESS_DETACH:

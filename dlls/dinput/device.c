@@ -145,9 +145,11 @@ DWORD get_config_key( HKEY defkey, HKEY appkey, const WCHAR *name, WCHAR *buffer
     return ERROR_FILE_NOT_FOUND;
 }
 
-BOOL device_instance_is_disabled( const WCHAR *instance, BOOL *override )
+BOOL device_instance_is_disabled( DIDEVICEINSTANCEW *instance, BOOL *override )
 {
-    static const WCHAR *joystick_key = L"Joysticks";
+    static const WCHAR disabled_str[] = {'d', 'i', 's', 'a', 'b', 'l', 'e', 'd', 0};
+    static const WCHAR override_str[] = {'o', 'v', 'e', 'r', 'r', 'i', 'd', 'e', 0};
+    static const WCHAR joystick_key[] = {'J', 'o', 'y', 's', 't', 'i', 'c', 'k', 's', 0};
     WCHAR buffer[MAX_PATH];
     HKEY hkey, appkey, temp;
     BOOL disable = FALSE;
@@ -171,16 +173,16 @@ BOOL device_instance_is_disabled( const WCHAR *instance, BOOL *override )
     }
 
     /* Look for the "controllername"="disabled" key */
-    if (!get_config_key( hkey, appkey, instance, buffer, sizeof(buffer) ))
+    if (!get_config_key( hkey, appkey, instance->tszInstanceName, buffer, sizeof(buffer) ))
     {
-        if (!wcscmp( L"disabled", buffer ))
+        if (!wcscmp( disabled_str, buffer ))
         {
-            TRACE( "Disabling joystick '%s' based on registry key.\n", debugstr_w(instance) );
+            TRACE( "Disabling joystick '%s' based on registry key.\n", debugstr_w(instance->tszInstanceName) );
             disable = TRUE;
         }
-        else if (override && !wcscmp( L"override", buffer ))
+        else if (override && !wcscmp( override_str, buffer ))
         {
-            TRACE( "Force enabling joystick '%s' based on registry key.\n", debugstr_w(instance) );
+            TRACE( "Force enabling joystick '%s' based on registry key.\n", debugstr_w(instance->tszInstanceName) );
             *override = TRUE;
         }
     }
@@ -737,7 +739,7 @@ static BOOL enum_objects_callback( struct dinput_device *impl, UINT index, struc
         return DIENUM_CONTINUE;
 
     /* Applications may return non-zero values instead of DIENUM_CONTINUE. */
-    return params->callback( instance, params->context ) ? DIENUM_CONTINUE : DIENUM_STOP;
+    return enum_callback_wrapper( params->callback, instance, params->context ) ? DIENUM_CONTINUE : DIENUM_STOP;   /* madeira-bcd: dinput-cdecl-callbacks-v1 */
 }
 
 static HRESULT WINAPI dinput_device_EnumObjects( IDirectInputDevice8W *iface, LPDIENUMDEVICEOBJECTSCALLBACKW callback,
@@ -1619,56 +1621,56 @@ static HRESULT WINAPI dinput_device_EnumEffects( IDirectInputDevice8W *iface, LP
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_ConstantForce );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_RAMPFORCE)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_RampForce );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_PERIODIC)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Square );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Sine );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Triangle );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_SawtoothUp );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_SawtoothDown );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     if (type == DIEFT_ALL || type == DIEFT_CONDITION)
     {
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Spring );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Damper );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Inertia );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
 
         hr = IDirectInputDevice8_GetEffectInfo( iface, &info, &GUID_Friction );
         if (FAILED(hr) && hr != DIERR_DEVICENOTREG) return hr;
-        if (hr == DI_OK && callback( &info, context ) == DIENUM_STOP) return DI_OK;
+        if (hr == DI_OK && enum_callback_wrapper( callback, &info, context ) == DIENUM_STOP) return DI_OK;
     }
 
     return DI_OK;
@@ -1966,7 +1968,6 @@ static BOOL init_object_app_data( struct dinput_device *device, UINT index, stru
     while (action-- > format->rgoAction)
     {
         if (action->dwObjID != instance->dwType) continue;
-        if (!IsEqualGUID( &action->guidInstance, &device->guid )) continue;
         properties->app_data = action->uAppData;
         break;
     }

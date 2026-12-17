@@ -303,6 +303,38 @@ HRESULT WINAPI vkd3d_D3DCompile2VKD3D(const void *data, SIZE_T data_size, const 
         const void *secondary_data, SIZE_T secondary_data_size, ID3DBlob **shader,
         ID3DBlob **error_messages, unsigned int compiler_version);
 
+/* madeira-bcd: d3dcompile diag (tools/patch-wine-d3dcompile-diag.py, night round 2026-11-11, BioShock 01NGQE): the compiler's verdict of a run-time
+ * HLSL compile never reached the log. A failed compile gets a header line, the first bytes of its source and the compiler's text (24 a
+ * process at most); one that succeeded with a text (warnings) gets the header line only (3 a process at most). Log only. */
+static void madeira_compile_diag(HRESULT hr, ID3DBlob *messages, const void *data, SIZE_T data_size, const char *entry_point,
+        const char *profile, UINT flags, UINT effect_flags)
+{
+    static LONG failed_said, warned_said;
+    SIZE_T size = messages ? ID3D10Blob_GetBufferSize(messages) : 0, off;
+    const char *text = size ? ID3D10Blob_GetBufferPointer(messages) : NULL;
+    LONG n;
+
+    if (FAILED(hr))
+    {
+        if ((n = InterlockedIncrement(&failed_said)) > 24) return;
+    }
+    else if (size)
+    {
+        if ((n = InterlockedIncrement(&warned_said)) > 3) return;
+    }
+    else return;
+
+    ERR("d3dcompile: v%d %s target=%s entry=%s flags=%#x eflags=%#x src=%Iu bytes hr=%#lx msgs=%Iu bytes #%ld\n", D3D_COMPILER_VERSION,
+            FAILED(hr) ? "FAILED" : "warnings", debugstr_a(profile), debugstr_a(entry_point), flags, effect_flags, data_size, hr, size, n);
+    if (FAILED(hr) && data)
+        ERR("d3dcompile:   src=%s\n", debugstr_an(data, data_size < 160 ? (int)data_size : 160));
+    if (FAILED(hr) && text)
+    {
+        for (off = 0; off < size && off < 1600; off += 320)
+            ERR("d3dcompile:   %s\n", debugstr_an(text + off, size - off < 320 ? (int)(size - off) : 320));
+    }
+}
+
 HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filename,
         const D3D_SHADER_MACRO *macros, ID3DInclude *include, const char *entry_point,
         const char *profile, UINT flags, UINT effect_flags, UINT secondary_flags,
@@ -310,7 +342,7 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
         ID3DBlob **messages_blob)
 {
     struct d3dcompiler_include_from_file include_from_file;
-    ID3DBlob *dummy_blob;
+    ID3DBlob *dummy_blob, *madeira_msgs = NULL, **madeira_out; /* madeira-bcd: d3dcompile diag */
     HRESULT hr;
 
     TRACE("data %p, data_size %Iu, filename %s, macros %p, include %p, entry_point %s, "
@@ -332,8 +364,13 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
     else
         shader_blob = &dummy_blob;
 
+    /* madeira-bcd: d3dcompile diag: vkd3d formats its text for every caller; a caller that gave no message blob gets a local one here. */
+    madeira_out = messages_blob ? messages_blob : &madeira_msgs;
     hr = vkd3d_D3DCompile2VKD3D(data, data_size, filename, macros, include, entry_point, profile, flags, effect_flags,
-            secondary_flags, secondary_data, secondary_data_size, shader_blob, messages_blob, D3D_COMPILER_VERSION);
+            secondary_flags, secondary_data, secondary_data_size, shader_blob, madeira_out, D3D_COMPILER_VERSION);
+    madeira_compile_diag(hr, *madeira_out, data, data_size, entry_point, profile, flags, effect_flags);
+    if (madeira_msgs)
+        ID3D10Blob_Release(madeira_msgs);
     if (SUCCEEDED(hr) && shader_blob == &dummy_blob)
         ID3D10Blob_Release(dummy_blob);
     return hr;

@@ -255,6 +255,70 @@ static const BOOL is_case_sensitive = FALSE;
 
 static pthread_mutex_t dir_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef WINE_IOS
+/* iOS-Madeira: every pseudo-process and the wineserver thread share one unix cwd (open_fd()
+ * fchdir()s to a root directory and back to the server dir, child launches and server connects
+ * fchdir() too), so NtQueryDirectoryFile's fchdir( fd ) + names relative to "." can list or stat
+ * another directory, and an entry whose stat fails is skipped as "no longer exists" without a
+ * word. Terraria's one listing of its Content folder came back without PixelShader.xnb and the
+ * game stopped at "Failed to load asset". dir_mutex only serializes NtQueryDirectoryFile itself.
+ * The readers now use the directory's absolute path (F_GETPATH), set under dir_mutex, and leave
+ * the cwd alone. MADEIRA_DIR_BY_PATH=0 restores the fchdir() read. With MADEIRA_FILE_TRACE=1,
+ * [dir-read] logs each listing: the path, the entries read and the ones skipped. */
+static char ios_dir_path[PATH_MAX];
+static unsigned int ios_dir_gone;   /* entries skipped because their stat failed */
+
+static BOOL ios_dir_read_by_path( int fd )
+{
+    static int enabled = -1;
+    struct stat fst, pst;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_DIR_BY_PATH" );
+        enabled = !(e && e[0] == '0');
+    }
+    ios_dir_path[0] = 0;
+    ios_dir_gone = 0;
+    if (!enabled || fcntl( fd, F_GETPATH, ios_dir_path ) == -1 ||
+        /* madeira-bcd: F_GETPATH of a directory that was removed (or removed and made again) while
+         * it is open still answers its old name, and "dir/name" would then be some other
+         * directory's entry or none: read by path only while the path names this very directory,
+         * otherwise take the fchdir() read that has always worked for such a descriptor. */
+        fstat( fd, &fst ) == -1 || stat( ios_dir_path, &pst ) == -1 ||
+        fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino)
+    {
+        ios_dir_path[0] = 0;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* the path of a directory entry: absolute while ios_dir_path is set, else name itself */
+static const char *ios_dir_entry_path( const char *name, char *buf, size_t size )
+{
+    if (!ios_dir_path[0] || snprintf( buf, size, "%s/%s", ios_dir_path, name ) >= size) return name;
+    return buf;
+}
+
+static void ios_dir_read_trace( unsigned int status, const IO_STATUS_BLOCK *io, const struct dir_data *data )
+{
+    static int on = -1;
+    static unsigned int n;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_FILE_TRACE" );
+        on = e && e[0] == '1';
+    }
+    if (!on || n >= 2000) return;
+    n++;
+    dprintf( 2, "[dir-read] #%u status=0x%08x bytes=%lu names=%u pos=%u gone=%u by-path=%d path=%s\n",
+             n, status, (unsigned long)io->Information, data ? data->count : 0, data ? data->pos : 0,
+             ios_dir_gone, ios_dir_path[0] != 0, ios_dir_path[0] ? ios_dir_path : "(cwd)" );
+}
+#endif
+
 /* check if a given Unicode char is OK in a DOS short name */
 static inline BOOL is_invalid_dos_char( WCHAR ch )
 {
@@ -488,6 +552,70 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
 #endif
 }
 
+#ifdef WINE_IOS
+/* madeira-bcd: madeira_xattr_pair (tools/patch-wine-file-xattr-one-list.py, engine review 2026-11-18). get_file_info and fd_get_file_info read
+ * two extended attributes of one file, the reparse tag and then the DOS attributes, and each read listed the file's attribute names
+ * first (xattr_exists): two lists of the same file for every directory entry and every attribute query. One list answers both.
+ * has[n] is what xattr_exists would have returned for name n (listed; or the list did not fit, ERANGE: ask for the value as before),
+ * err[n] the errno it would have left. MADEIRA_XATTR_ONE_LIST=0 lists once per name again. */
+struct madeira_xattr_pair { int valid, has[2], err[2]; };
+
+static int madeira_xattr_one_list(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_XATTR_ONE_LIST" );
+        on = !(e && e[0] == '0' && !e[1]);
+    }
+    return on;
+}
+
+static void madeira_xattr_pair_list( const char *path, int filedes, const char *name0, const char *name1,
+                                     struct madeira_xattr_pair *pair )
+{
+    char xattrs[1024];
+    ssize_t i = 0, ret;
+
+    pair->valid = 0;
+    if (!madeira_xattr_one_list()) return;
+    if (path)
+        ret = listxattr( path, xattrs, sizeof(xattrs), 0 );
+    else
+        ret = flistxattr( filedes, xattrs, sizeof(xattrs), 0 );
+    pair->valid = 1;
+    if (ret == -1)
+    {
+        pair->has[0] = pair->has[1] = errno == ERANGE;
+        pair->err[0] = pair->err[1] = errno;
+        return;
+    }
+    pair->has[0] = pair->has[1] = 0;
+    pair->err[0] = pair->err[1] = ENOATTR;
+    while (i < ret)
+    {
+        if (!strcmp( name0, &xattrs[i] )) pair->has[0] = 1;
+        if (!strcmp( name1, &xattrs[i] )) pair->has[1] = 1;
+        i += strlen(&xattrs[i]) + 1;
+    }
+}
+
+/* xattr_get (path) or xattr_fget (no path) for name number n of a listed pair */
+static int madeira_xattr_pair_get( const char *path, int filedes, const struct madeira_xattr_pair *pair, int n,
+                                   const char *name, void *value, size_t size )
+{
+    if (!pair->valid)
+        return path ? xattr_get( path, name, value, size ) : xattr_fget( filedes, name, value, size );
+    if (!pair->has[n])
+    {
+        errno = pair->err[n];
+        return -1;
+    }
+    return path ? getxattr( path, name, value, size, 0, 0 ) : fgetxattr( filedes, name, value, size, 0, 0 );
+}
+#endif
+
 
 /* get space from the current directory data buffer, allocating a new one if necessary */
 static void *get_dir_data_space( struct dir_data *data, unsigned int size )
@@ -571,6 +699,87 @@ static void free_dir_data( struct dir_data *data )
     free( data->mask.Buffer );
     free( data );
 }
+
+#ifdef WINE_IOS
+/* iOS-Madeira: the client half of the directory cache (dir_data_cache) is one array in this
+ * address space, shared by every pseudo-process, but the server hands out its slots per process
+ * (get_directory_cache_entry), so handles of two processes got the same slot. Terraria's first
+ * query of its Content folder found a listing another handle had already read to the end and
+ * returned STATUS_NO_MORE_FILES with nothing in it ([dir-read] names=1 pos=1 on build 32). Each
+ * process now has its own array, switched in under dir_mutex. The server reissues the ids of
+ * dead processes, so a new process drops what a dead one with its id left behind
+ * (madeira_dir_cache_flush_pid, called from server_init_process_done). */
+struct ios_dir_cache
+{
+    struct list        entry;
+    unsigned int       pid;
+    struct dir_data  **cache;
+    unsigned int       size;
+};
+
+static struct list ios_dir_caches = LIST_INIT( ios_dir_caches );
+static struct ios_dir_cache *ios_dir_cache_cur;   /* the process dir_data_cache belongs to */
+
+static unsigned int ios_dir_cache_pid(void)
+{
+    TEB *teb = NtCurrentTeb();
+    return teb ? (unsigned int)(ULONG_PTR)teb->ClientId.UniqueProcess : 0;
+}
+
+/* make dir_data_cache the calling process's array; dir_mutex held */
+static BOOL ios_dir_cache_select(void)
+{
+    unsigned int pid = ios_dir_cache_pid();
+    struct ios_dir_cache *c;
+
+    if (ios_dir_cache_cur && ios_dir_cache_cur->pid == pid) return TRUE;
+    if (ios_dir_cache_cur)
+    {
+        ios_dir_cache_cur->cache = dir_data_cache;
+        ios_dir_cache_cur->size = dir_data_cache_size;
+    }
+    dir_data_cache = NULL;
+    dir_data_cache_size = 0;
+    ios_dir_cache_cur = NULL;
+    LIST_FOR_EACH_ENTRY( c, &ios_dir_caches, struct ios_dir_cache, entry )
+        if (c->pid == pid) goto found;
+    if (!(c = calloc( 1, sizeof(*c) ))) return FALSE;
+    c->pid = pid;
+    list_add_head( &ios_dir_caches, &c->entry );
+found:
+    dir_data_cache = c->cache;
+    dir_data_cache_size = c->size;
+    ios_dir_cache_cur = c;
+    return TRUE;
+}
+
+void madeira_dir_cache_flush_pid(void)
+{
+    unsigned int pid = ios_dir_cache_pid(), i;
+    struct ios_dir_cache *c;
+
+    if (!pid) return;
+    mutex_lock( &dir_mutex );
+    LIST_FOR_EACH_ENTRY( c, &ios_dir_caches, struct ios_dir_cache, entry )
+    {
+        if (c->pid != pid) continue;
+        if (c == ios_dir_cache_cur)
+        {
+            c->cache = dir_data_cache;
+            c->size = dir_data_cache_size;
+            dir_data_cache = NULL;
+            dir_data_cache_size = 0;
+            ios_dir_cache_cur = NULL;
+        }
+        for (i = 0; i < c->size; i++) free_dir_data( c->cache[i] );
+        free( c->cache );
+        list_remove( &c->entry );
+        free( c );
+        break;
+    }
+    mutex_unlock( &dir_mutex );
+}
+#endif
 
 
 /* support for a directory queue for filesystem searches */
@@ -1039,6 +1248,398 @@ static BOOLEAN get_dir_case_sensitivity( int root_fd, const char *dir )
 }
 
 
+#ifdef WINE_IOS
+/* Madeira: directory listings kept in memory for case-insensitive lookups.
+ *
+ * find_file_in_dir answers a name it cannot stat in its exact case by asking
+ * for the volume's case sensitivity and reading the whole directory, and
+ * lookup_unix_name repeats both for the reparse name ("name?") whenever that
+ * fails. Source-engine games probe thousands of absent paths (each search path
+ * for every material, model and sound), and on iOS every one of those path
+ * syscalls pays the sandbox's path evaluation: Team Fortress 2 spent ~90% of
+ * its loading thread there, also during play.
+ *
+ * Each directory's names are kept per unix path and matched with the same
+ * wcsnicmp the scan uses. An entry is trusted for dircache_ttl_ms after it was
+ * last checked, as long as no create, rename, link or delete went through
+ * Wine since (dircache_gen); otherwise one stat compares the directory's
+ * device, inode and mtime, and it is read again only if they changed. Only
+ * lookups from the root (absolute paths) are cached; a directory that cannot
+ * be listed falls back to the scan. madeira-bcd: OFF unless MADEIRA_DIRCACHE=1
+ * (upstream has it on and MADEIRA_DIRCACHE=0 turning it off): its benefit is
+ * measured on Team Fortress 2 only, so it is a per-game setting here;
+ * MADEIRA_DIRCACHE_TTL_MS sets the trust window (default 1000, 0 checks the
+ * directory on every lookup). */
+
+#define DIRCACHE_BUCKETS   2048
+#define DIRCACHE_MAX_DIRS  8192        /* the whole cache is dropped past these */
+#define DIRCACHE_MAX_NAMES (1 << 20)
+#define DIRCACHE_MAX_DIR_NAMES 65536   /* larger directories are not cached */
+
+struct dircache_name
+{
+    unsigned int   hash;     /* of the upper-cased WCHAR name */
+    unsigned int   woff;     /* into dir->wbuf */
+    unsigned int   uoff;     /* into dir->ubuf, NUL-terminated */
+    unsigned short wlen;
+};
+
+struct dircache_dir
+{
+    struct dircache_dir  *next;
+    unsigned int          path_hash;
+    unsigned int          path_len;
+    char                 *path;
+    dev_t                 dev;
+    ino_t                 ino;
+    struct timespec       mtime;
+    unsigned int          gen;       /* dircache_gen when last checked */
+    ULONGLONG             checked;   /* monotonic ms when last checked */
+    BOOL                  unlisted;  /* opendir failed: let the scan answer */
+    unsigned int          count;
+    struct dircache_name *names;
+    WCHAR                *wbuf;
+    char                 *ubuf;
+};
+
+/* Locked with pthread_mutex_lock, not mutex_lock: every pseudo-process shares
+ * this cache, and one that exits sets the global process_exiting, which turns
+ * mutex_lock into a no-op for all of them. Nothing in the locked sections
+ * calls the server or can fault. */
+static pthread_mutex_t dircache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct dircache_dir *dircache_table[DIRCACHE_BUCKETS];
+static unsigned int dircache_dirs, dircache_names;
+static volatile unsigned int dircache_gen;
+static int dircache_on = -1;
+static ULONGLONG dircache_ttl_ms = 1000;
+static struct
+{
+    unsigned int lookups, found, absent, fallback, checks, reads, flushes;
+    ULONGLONG last_report;
+} dircache_stats;
+
+static ULONGLONG dircache_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC_RAW, &ts );
+    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static BOOL dircache_enabled(void)
+{
+    if (dircache_on < 0)
+    {
+        const char *v = getenv( "MADEIRA_DIRCACHE" );
+        const char *ttl = getenv( "MADEIRA_DIRCACHE_TTL_MS" );
+        if (ttl && *ttl) dircache_ttl_ms = strtoul( ttl, NULL, 10 );
+        dircache_on = v && v[0] == '1' && !v[1];
+        if (dircache_on)
+            ERR( "[dircache] on, trust window %u ms (MADEIRA_DIRCACHE=1)\n", (unsigned int)dircache_ttl_ms );
+    }
+    return dircache_on;
+}
+
+/* Called after Wine creates, renames, links or deletes a file: every entry is
+ * checked against its directory again before it is used. */
+static void dircache_changed(void)
+{
+    if (dircache_on <= 0) return;   /* off, or not asked yet: no entry exists that could be stale */
+    __atomic_add_fetch( &dircache_gen, 1, __ATOMIC_RELEASE );
+}
+
+/* The same, for the wineserver (build/wineserver/fd_ios.c), which runs in this
+ * process and deletes files on close, makes directories and renames. */
+void madeira_dircache_changed(void)
+{
+    dircache_changed();
+}
+
+static unsigned int dircache_hash_path( const char *path, unsigned int len )
+{
+    unsigned int h = 2166136261u;
+    while (len--) h = (h ^ (unsigned char)*path++) * 16777619u;
+    return h;
+}
+
+static unsigned int dircache_hash_name( const WCHAR *name, int len )
+{
+    unsigned int h = 2166136261u;
+    while (len--) h = (h ^ ntdll_towupper( *name++ )) * 16777619u;
+    return h;
+}
+
+static void dircache_free_dir( struct dircache_dir *dir )
+{
+    free( dir->names );
+    free( dir->wbuf );
+    free( dir->ubuf );
+    free( dir->path );
+    free( dir );
+}
+
+/* caller holds dircache_mutex */
+static void dircache_flush(void)
+{
+    unsigned int i;
+    for (i = 0; i < DIRCACHE_BUCKETS; i++)
+    {
+        struct dircache_dir *dir = dircache_table[i], *next;
+        for (; dir; dir = next)
+        {
+            next = dir->next;
+            dircache_free_dir( dir );
+        }
+        dircache_table[i] = NULL;
+    }
+    dircache_dirs = dircache_names = 0;
+    dircache_stats.flushes++;
+}
+
+/* caller holds dircache_mutex */
+static struct dircache_dir *dircache_get( const char *path, unsigned int len, unsigned int hash )
+{
+    struct dircache_dir *dir;
+    for (dir = dircache_table[hash % DIRCACHE_BUCKETS]; dir; dir = dir->next)
+        if (dir->path_hash == hash && dir->path_len == len && !memcmp( dir->path, path, len ))
+            return dir;
+    return NULL;
+}
+
+/* caller holds dircache_mutex; replaces an entry for the same path */
+static void dircache_put( struct dircache_dir *dir )
+{
+    struct dircache_dir **p = &dircache_table[dir->path_hash % DIRCACHE_BUCKETS];
+
+    for (; *p; p = &(*p)->next)
+    {
+        struct dircache_dir *old = *p;
+        if (old->path_hash != dir->path_hash || old->path_len != dir->path_len ||
+            memcmp( old->path, dir->path, dir->path_len )) continue;
+        dir->next = old->next;
+        *p = dir;
+        dircache_names -= old->count;
+        dircache_names += dir->count;
+        dircache_free_dir( old );
+        return;
+    }
+    if (dircache_dirs >= DIRCACHE_MAX_DIRS || dircache_names + dir->count > DIRCACHE_MAX_NAMES)
+    {
+        dircache_flush();
+        p = &dircache_table[dir->path_hash % DIRCACHE_BUCKETS];
+    }
+    dir->next = *p;
+    *p = dir;
+    dircache_dirs++;
+    dircache_names += dir->count;
+}
+
+static BOOL dircache_same( const struct dircache_dir *dir, const struct stat *st )
+{
+    return dir->dev == st->st_dev && dir->ino == st->st_ino &&
+           dir->mtime.tv_sec == st->st_mtimespec.tv_sec &&
+           dir->mtime.tv_nsec == st->st_mtimespec.tv_nsec;
+}
+
+/* Reads a directory into a new entry, or one marked unlisted when it cannot be
+ * read; NULL when out of memory. */
+static struct dircache_dir *dircache_read( const char *path, unsigned int len, unsigned int hash,
+                                           const struct stat *st, unsigned int gen )
+{
+    WCHAR buffer[MAX_DIR_ENTRY_LEN];
+    struct dircache_dir *dir;
+    struct dirent *de;
+    struct stat dst;
+    unsigned int cap = 64, wcap = 1024, ucap = 1024, wused = 0, uused = 0;
+    DIR *d;
+
+    if (!(dir = calloc( 1, sizeof(*dir) ))) return NULL;
+    if (!(dir->path = malloc( len + 1 )))
+    {
+        free( dir );
+        return NULL;
+    }
+    memcpy( dir->path, path, len );
+    dir->path[len] = 0;
+    dir->path_len = len;
+    dir->path_hash = hash;
+    dir->gen = gen;
+    dir->checked = dircache_now_ms();
+    dir->dev = st->st_dev;
+    dir->ino = st->st_ino;
+    dir->mtime = st->st_mtimespec;
+
+    if (!(d = opendir( dir->path )))
+    {
+        dir->unlisted = TRUE;
+        return dir;
+    }
+    /* the listing belongs to the directory as it is now */
+    if (!fstat( dirfd( d ), &dst ))
+    {
+        dir->dev = dst.st_dev;
+        dir->ino = dst.st_ino;
+        dir->mtime = dst.st_mtimespec;
+    }
+    dir->names = malloc( cap * sizeof(*dir->names) );
+    dir->wbuf = malloc( wcap * sizeof(WCHAR) );
+    dir->ubuf = malloc( ucap );
+    if (!dir->names || !dir->wbuf || !dir->ubuf) goto failed;
+
+    while ((de = readdir( d )))
+    {
+        unsigned int ulen = strlen( de->d_name ) + 1;
+        int ret = ntdll_umbstowcs( de->d_name, ulen - 1, buffer, MAX_DIR_ENTRY_LEN );
+        struct dircache_name *n;
+
+        if (ret <= 0) continue;
+        if (dir->count == DIRCACHE_MAX_DIR_NAMES)
+        {
+            dir->unlisted = TRUE;  /* too big to keep: the scan answers */
+            dir->count = 0;
+            free( dir->names );
+            free( dir->wbuf );
+            free( dir->ubuf );
+            dir->names = NULL;
+            dir->wbuf = NULL;
+            dir->ubuf = NULL;
+            break;
+        }
+        if (dir->count == cap)
+        {
+            void *p = realloc( dir->names, (cap *= 2) * sizeof(*dir->names) );
+            if (!p) goto failed;
+            dir->names = p;
+        }
+        if (wused + ret > wcap)
+        {
+            void *p;
+            while (wused + ret > wcap) wcap *= 2;
+            if (!(p = realloc( dir->wbuf, wcap * sizeof(WCHAR) ))) goto failed;
+            dir->wbuf = p;
+        }
+        if (uused + ulen > ucap)
+        {
+            void *p;
+            while (uused + ulen > ucap) ucap *= 2;
+            if (!(p = realloc( dir->ubuf, ucap ))) goto failed;
+            dir->ubuf = p;
+        }
+        n = &dir->names[dir->count++];
+        n->hash = dircache_hash_name( buffer, ret );
+        n->wlen = ret;
+        n->woff = wused;
+        n->uoff = uused;
+        memcpy( dir->wbuf + wused, buffer, ret * sizeof(WCHAR) );
+        memcpy( dir->ubuf + uused, de->d_name, ulen );
+        wused += ret;
+        uused += ulen;
+    }
+    closedir( d );
+    return dir;
+
+failed:
+    closedir( d );
+    dircache_free_dir( dir );
+    return NULL;
+}
+
+/* caller holds dircache_mutex. 1 with the on-disk name copied to out, 0 when
+ * the directory has no such name, -1 when the scan has to answer. */
+static int dircache_match( const struct dircache_dir *dir, const WCHAR *name, int length, char *out )
+{
+    unsigned int i, hash;
+
+    if (dir->unlisted) return -1;
+    hash = dircache_hash_name( name, length );
+    for (i = 0; i < dir->count; i++)
+    {
+        const struct dircache_name *n = &dir->names[i];
+        if (n->hash != hash || n->wlen != length) continue;
+        if (wcsnicmp( dir->wbuf + n->woff, name, length )) continue;
+        strcpy( out, dir->ubuf + n->uoff );
+        return 1;
+    }
+    return 0;
+}
+
+/* caller holds dircache_mutex */
+static int dircache_count( int r )
+{
+    if (r > 0) dircache_stats.found++;
+    else if (!r) dircache_stats.absent++;
+    else dircache_stats.fallback++;
+    return r;
+}
+
+/* caller holds dircache_mutex */
+static void dircache_report( ULONGLONG now )
+{
+    if (now - dircache_stats.last_report < 10000) return;
+    dircache_stats.last_report = now;
+    ERR( "[dircache] lookups %u: found %u, absent %u, scanned %u | dir checks %u, reads %u, "
+         "flushes %u | %u dirs, %u names\n",
+         dircache_stats.lookups, dircache_stats.found, dircache_stats.absent,
+         dircache_stats.fallback, dircache_stats.checks, dircache_stats.reads,
+         dircache_stats.flushes, dircache_dirs, dircache_names );
+}
+
+/* Looks name up in the directory dir[0..len), which must be an absolute path.
+ * 1: found, its on-disk name copied to out (room for MAX_DIR_ENTRY_LEN + 1);
+ * 0: the directory has no such name; -1: not answered, use the scan. */
+static int dircache_find( const char *dir_path, unsigned int len, const WCHAR *name, int length, char *out )
+{
+    unsigned int hash = dircache_hash_path( dir_path, len ), gen;
+    struct dircache_dir *dir, *fresh;
+    struct stat st;
+    ULONGLONG now = dircache_now_ms();
+    char path[PATH_MAX];
+    int r;
+
+    if (len >= sizeof(path)) return -1;
+
+    pthread_mutex_lock( &dircache_mutex );
+    dircache_stats.lookups++;
+    dircache_report( now );
+    dir = dircache_get( dir_path, len, hash );
+    if (dir && dir->gen == __atomic_load_n( &dircache_gen, __ATOMIC_ACQUIRE ) &&
+        now - dir->checked < dircache_ttl_ms)
+    {
+        r = dircache_count( dircache_match( dir, name, length, out ) );
+        pthread_mutex_unlock( &dircache_mutex );
+        return r;
+    }
+    dircache_stats.checks++;
+    pthread_mutex_unlock( &dircache_mutex );
+
+    /* taken before the stat, so a change racing with it is checked next time */
+    gen = __atomic_load_n( &dircache_gen, __ATOMIC_ACQUIRE );
+    memcpy( path, dir_path, len );
+    path[len] = 0;
+    if (stat( path, &st ) || !S_ISDIR( st.st_mode )) return -1;  /* the scan reports the error */
+
+    pthread_mutex_lock( &dircache_mutex );
+    if ((dir = dircache_get( dir_path, len, hash )) && dircache_same( dir, &st ))
+    {
+        dir->gen = gen;
+        dir->checked = now;
+        r = dircache_count( dircache_match( dir, name, length, out ) );
+        pthread_mutex_unlock( &dircache_mutex );
+        return r;
+    }
+    dircache_stats.reads++;
+    pthread_mutex_unlock( &dircache_mutex );
+
+    if (!(fresh = dircache_read( path, len, hash, &st, gen ))) return -1;
+
+    pthread_mutex_lock( &dircache_mutex );
+    dircache_put( fresh );
+    r = dircache_count( dircache_match( fresh, name, length, out ) );
+    pthread_mutex_unlock( &dircache_mutex );
+    return r;
+}
+#endif /* WINE_IOS */
+
+
 /***********************************************************************
  *           is_hidden_file
  *
@@ -1385,14 +1986,24 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
+#ifdef WINE_IOS
+    struct madeira_xattr_pair madeira_xp;
+    madeira_xattr_pair_list( NULL, fd, XATTR_REPARSE, SAMBA_XATTR_DOS_ATTRIB, &madeira_xp );
+    attr_len = madeira_xattr_pair_get( NULL, fd, &madeira_xp, 0, XATTR_REPARSE, buffer, sizeof(buffer) );
+#else
     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
+#endif
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
+#ifdef WINE_IOS
+    attr_len = madeira_xattr_pair_get( NULL, fd, &madeira_xp, 1, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#else
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#endif
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
@@ -1502,14 +2113,24 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
+#ifdef WINE_IOS
+    struct madeira_xattr_pair madeira_xp;
+    madeira_xattr_pair_list( path, -1, XATTR_REPARSE, SAMBA_XATTR_DOS_ATTRIB, &madeira_xp );
+    attr_len = madeira_xattr_pair_get( path, -1, &madeira_xp, 0, XATTR_REPARSE, buffer, sizeof(buffer) );
+#else
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+#endif
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
+#ifdef WINE_IOS
+    attr_len = madeira_xattr_pair_get( path, -1, &madeira_xp, 1, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#else
     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#endif
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
@@ -2139,10 +2760,19 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
     union file_directory_info *info;
     struct stat st;
     ULONG name_len, start, dir_size, attributes, reparse_tag;
+    const char *path = names->unix_name;
+#ifdef WINE_IOS
+    char full[PATH_MAX];
 
-    if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+    path = ios_dir_entry_path( names->unix_name, full, sizeof(full) );
+#endif
+
+    if (get_file_info( path, &st, &attributes, &reparse_tag ) == -1)
     {
         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
+#ifdef WINE_IOS
+        ios_dir_gone++;
+#endif
         return STATUS_SUCCESS;
     }
     if (is_ignored_file( &st ))
@@ -2306,6 +2936,11 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
         char name[NAME_MAX * 3 + 1];
     } buffer;
 #pragma pack(pop)
+#ifdef WINE_IOS
+    char full[PATH_MAX];
+
+    unix_name = ios_dir_entry_path( unix_name, full, sizeof(full) );
+#endif
 
     memset( &attrlist, 0, sizeof(attrlist) );
     attrlist.bitmapcount = ATTR_BIT_MAP_COUNT;
@@ -2340,10 +2975,17 @@ static NTSTATUS read_directory_data_getattrlist( struct dir_data *data, const ch
 static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *unix_name )
 {
     struct stat st;
+    const char *dir = ".", *path = unix_name;
+#ifdef WINE_IOS
+    char full[PATH_MAX];
+
+    if (ios_dir_path[0]) dir = ios_dir_path;
+    path = ios_dir_entry_path( unix_name, full, sizeof(full) );
+#endif
 
     /* if the file system is not case sensitive we can't find the actual name through stat() */
-    if (!get_dir_case_sensitivity( AT_FDCWD, "." )) return STATUS_NO_SUCH_FILE;
-    if (stat( unix_name, &st ) == -1) return STATUS_NO_SUCH_FILE;
+    if (!get_dir_case_sensitivity( AT_FDCWD, dir )) return STATUS_NO_SUCH_FILE;
+    if (stat( path, &st ) == -1) return STATUS_NO_SUCH_FILE;
 
     TRACE( "found %s\n", debugstr_a(unix_name) );
 
@@ -2362,7 +3004,11 @@ static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICOD
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
+#ifdef WINE_IOS
+    DIR *dir = opendir( ios_dir_path[0] ? ios_dir_path : "." );
+#else
     DIR *dir = opendir( "." );
+#endif
 
     if (!dir) return STATUS_NO_SUCH_FILE;
 
@@ -2507,6 +3153,9 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
     unsigned int status;
     BOOLEAN fresh_handle;
 
+#ifdef WINE_IOS
+    if (!ios_dir_cache_select()) return STATUS_NO_MEMORY;
+#endif
     SERVER_START_REQ( get_directory_cache_entry )
     {
         req->handle = wine_server_obj_handle( handle );
@@ -2565,6 +3214,104 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 }
 
 
+#ifdef WINE_IOS
+/* madeira-bcd: [dir-storm] (tools/patch-wine-dir-storm.py, night round 2026-11-11, A2 S4: Spec Ops: The Line 0TF6NN, the Steam Client Service's
+ * "ClientModuleManagerPool:0" at 95 % CPU in NtQueryDirectoryFile): time inside directory listings, per ten-second window ([dir-storm], a window
+ * of 2 s or more, 24 lines at most) and a single listing of 500 ms or more ([dir-slow], 12 lines at most). Log only. NtQueryDirectoryFile holds
+ * dir_mutex while it works, so the counters need no atomics. */
+#include <mach/mach_time.h>
+static struct
+{
+    unsigned long long window, ticks, slow_ticks, bytes;
+    unsigned int calls, slow_names, storm_lines, slow_lines;
+    char slow_dir[96];
+} madeira_ds;
+
+static int madeira_ds_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_DIR_STORM" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static unsigned long long madeira_ds_ms( unsigned long long ticks )
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info( &tb );
+    return ticks * tb.numer / tb.denom / 1000000;
+}
+
+/* the directory of fd as the Windows drive sees it when it is below one, else the end of the unix path */
+static void madeira_ds_dir( int fd, char *out, size_t size )
+{
+    char path[PATH_MAX];
+    const char *p, *drive;
+
+    out[0] = 0;
+    if (fcntl( fd, F_GETPATH, path ) == -1) { snprintf( out, size, "(unknown)" ); return; }
+    if ((drive = strstr( path, "/dosdevices/" ))) p = drive + strlen( "/dosdevices/" );
+    else p = path + (strlen( path ) > size - 1 ? strlen( path ) - (size - 1) : 0);
+    snprintf( out, size, "%s", p );
+}
+
+static void madeira_ds_note( unsigned long long t0, int fd, unsigned int status, const IO_STATUS_BLOCK *io, const struct dir_data *data,
+                             const UNICODE_STRING *mask )
+{
+    unsigned long long now = mach_absolute_time(), dt = now - t0, ms = madeira_ds_ms( dt );
+    unsigned int names = data ? data->count : 0, i;
+    char dir[96], mask_a[32];
+
+    madeira_ds.calls++;
+    madeira_ds.ticks += dt;
+    madeira_ds.bytes += io->Information;
+    if (ms >= 500 || dt > madeira_ds.slow_ticks)
+    {
+        madeira_ds_dir( fd, dir, sizeof(dir) );
+        if (dt > madeira_ds.slow_ticks)
+        {
+            madeira_ds.slow_ticks = dt;
+            madeira_ds.slow_names = names;
+            memcpy( madeira_ds.slow_dir, dir, sizeof(dir) );
+        }
+        if (ms >= 500 && madeira_ds.slow_lines < 12)
+        {
+            for (i = 0; mask && i < mask->Length / sizeof(WCHAR) && i < sizeof(mask_a) - 1; i++)
+                mask_a[i] = (mask->Buffer[i] >= 32 && mask->Buffer[i] < 127) ? (char)mask->Buffer[i] : '?';
+            mask_a[mask ? i : 0] = 0;
+            madeira_ds.slow_lines++;
+            fprintf( stderr, "[dir-slow] r652 %llu ms status=0x%08x bytes=%lu names=%u pos=%u mask=%s dir=%s\n", ms, status,
+                     (unsigned long)io->Information, names, data ? data->pos : 0, mask_a, dir );
+        }
+    }
+    if (!madeira_ds.window)
+    {
+        madeira_ds.window = now;
+        return;
+    }
+    if (madeira_ds_ms( now - madeira_ds.window ) < 10000) return;
+    {
+        unsigned long long wall = madeira_ds_ms( now - madeira_ds.window ), in = madeira_ds_ms( madeira_ds.ticks );
+
+        if (in >= 2000 && madeira_ds.storm_lines < 24)
+        {
+            madeira_ds.storm_lines++;
+            fprintf( stderr, "[dir-storm] r652 %llus: calls=%u ms-in-calls=%llu (%llu%% of the window) bytes=%llu slowest=%llu ms names=%u dir=%s\n",
+                     wall / 1000, madeira_ds.calls, in, wall ? in * 100 / wall : 0, madeira_ds.bytes, madeira_ds_ms( madeira_ds.slow_ticks ),
+                     madeira_ds.slow_names, madeira_ds.slow_dir );
+        }
+        madeira_ds.window = now;
+        madeira_ds.calls = 0;
+        madeira_ds.ticks = madeira_ds.slow_ticks = madeira_ds.bytes = 0;
+        madeira_ds.slow_names = 0;
+        madeira_ds.slow_dir[0] = 0;
+    }
+}
+#endif
+
 /******************************************************************************
  *              NtQueryDirectoryFile   (NTDLL.@)
  */
@@ -2575,8 +3322,12 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 {
     int cwd, fd, needs_close;
     enum server_fd_type type;
-    struct dir_data *data;
+    struct dir_data *data = NULL;
     unsigned int status;
+    BOOL by_path = FALSE;
+#ifdef WINE_IOS
+    unsigned long long madeira_ds_t0 = 0;   /* madeira-bcd: [dir-storm] */
+#endif
 
     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
           handle, event, apc_routine, apc_context, io, buffer,
@@ -2628,8 +3379,12 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     mutex_lock( &dir_mutex );
 
-    cwd = open( ".", O_RDONLY );
-    if (fchdir( fd ) != -1)
+#ifdef WINE_IOS
+    if (madeira_ds_on()) madeira_ds_t0 = mach_absolute_time();   /* madeira-bcd: [dir-storm] */
+    by_path = ios_dir_read_by_path( fd );
+#endif
+    cwd = by_path ? -1 : open( ".", O_RDONLY );
+    if (by_path || fchdir( fd ) != -1)
     {
         if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
         {
@@ -2645,11 +3400,16 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
             if (!last_info) status = STATUS_NO_MORE_FILES;
             else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
         }
-        if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
+        if (!by_path && (cwd == -1 || fchdir( cwd ) == -1)) chdir( "/" );
     }
     else status = errno_to_status( errno );
 
     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
+#ifdef WINE_IOS
+    if (madeira_ds_t0) madeira_ds_note( madeira_ds_t0, fd, status, io, data, mask );   /* madeira-bcd: [dir-storm] */
+    ios_dir_read_trace( status, io, data );
+    ios_dir_path[0] = 0;
+#endif
 
     mutex_unlock( &dir_mutex );
 
@@ -2667,15 +3427,128 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
+#ifdef WINE_IOS
+/* madeira-bcd: [file-census] (tools/patch-wine-file-census.py, round 624, agent D2 S19: Counter-Strike: Source's CreateFileA storm,
+ * QJKJZJ / RQ8CSF): component lookups, shortcut hits, misses, directory scans and the time spent, per ten-second window. Log only. */
+#include <mach/mach_time.h>
+static struct
+{
+    long long full_tries, full_hits, lookups, shortcut_hits, misses, scans, entries;
+    unsigned long long ticks, slow_ticks, window;
+} madeira_fc;
+static char madeira_fc_slow_path[64];
+static int madeira_fc_case = -1, madeira_fc_lines;
+
+static int madeira_fc_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_FILE_CENSUS" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static unsigned long long madeira_fc_us( unsigned long long ticks )
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info( &tb );
+    return ticks * tb.numer / tb.denom / 1000;
+}
+
+static void madeira_fc_note( NTSTATUS status, unsigned long long t0, const char *unix_name )
+{
+    unsigned long long now = mach_absolute_time(), dt = now - t0, start, slow;
+    long long lookups;
+
+    __atomic_add_fetch( &madeira_fc.lookups, 1, __ATOMIC_RELAXED );
+    if (status) __atomic_add_fetch( &madeira_fc.misses, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &madeira_fc.ticks, dt, __ATOMIC_RELAXED );
+    if (dt > __atomic_load_n( &madeira_fc.slow_ticks, __ATOMIC_RELAXED ))
+    {
+        size_t len = strlen( unix_name );
+        __atomic_store_n( &madeira_fc.slow_ticks, dt, __ATOMIC_RELAXED );
+        snprintf( madeira_fc_slow_path, sizeof(madeira_fc_slow_path), "%s", unix_name + (len > 60 ? len - 60 : 0) );
+    }
+    start = __atomic_load_n( &madeira_fc.window, __ATOMIC_RELAXED );
+    if (!start)
+    {
+        __atomic_compare_exchange_n( &madeira_fc.window, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+        return;
+    }
+    if (madeira_fc_us( now - start ) < 10000000) return;
+    if (!__atomic_compare_exchange_n( &madeira_fc.window, &start, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED )) return;
+    lookups = __atomic_exchange_n( &madeira_fc.lookups, 0, __ATOMIC_RELAXED );
+    {
+        long long full_tries = __atomic_exchange_n( &madeira_fc.full_tries, 0, __ATOMIC_RELAXED );
+        long long full_hits = __atomic_exchange_n( &madeira_fc.full_hits, 0, __ATOMIC_RELAXED );
+        long long hits = __atomic_exchange_n( &madeira_fc.shortcut_hits, 0, __ATOMIC_RELAXED );
+        long long misses = __atomic_exchange_n( &madeira_fc.misses, 0, __ATOMIC_RELAXED );
+        long long scans = __atomic_exchange_n( &madeira_fc.scans, 0, __ATOMIC_RELAXED );
+        long long entries = __atomic_exchange_n( &madeira_fc.entries, 0, __ATOMIC_RELAXED );
+        unsigned long long us = madeira_fc_us( __atomic_exchange_n( &madeira_fc.ticks, 0, __ATOMIC_RELAXED ) );
+        unsigned long long wall = madeira_fc_us( now - start );
+
+        slow = madeira_fc_us( __atomic_exchange_n( &madeira_fc.slow_ticks, 0, __ATOMIC_RELAXED ) );
+        if (lookups < 200 || __atomic_add_fetch( &madeira_fc_lines, 1, __ATOMIC_RELAXED ) > 60) return;
+        fprintf( stderr, "[file-census] r624 %llus: case-sensitive=%d full-path-tries=%lld full-path-hits=%lld component-lookups=%lld "
+                 "shortcut-hits=%lld misses=%lld scans=%lld entries-scanned=%lld us-in-lookup=%llu (%llu%% of the window) "
+                 "slowest=%llu.%03llu ms ...%s\n", wall / 1000000, madeira_fc_case, full_tries, full_hits, lookups, hits, misses,
+                 scans, entries, us, wall ? us * 100 / wall : 0, slow / 1000, slow % 1000, madeira_fc_slow_path );
+    }
+}
+
+static NTSTATUS madeira_fc_find_inner( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+                                       BOOLEAN check_case );
+
+static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+                                  BOOLEAN check_case )
+{
+    unsigned long long t0;
+    NTSTATUS status;
+
+    if (!madeira_fc_on()) return madeira_fc_find_inner( root_fd, unix_name, pos, name, length, check_case );
+    t0 = mach_absolute_time();
+    status = madeira_fc_find_inner( root_fd, unix_name, pos, name, length, check_case );
+    madeira_fc_note( status, t0, unix_name );
+    return status;
+}
+#define find_file_in_dir madeira_fc_find_inner
+#endif
+
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
                                   BOOLEAN check_case )
 {
     WCHAR buffer[MAX_DIR_ENTRY_LEN];
+#ifdef WINE_IOS
+#undef find_file_in_dir
+#endif
     BOOLEAN is_name_8_dot_3;
     DIR *dir;
     struct dirent *de;
     struct stat st;
     int fd, ret;
+
+#ifdef WINE_IOS
+    /* Madeira: answer from the directory's cached listing (see dircache_find).
+     * Short names (PROGRA~1) still go through the scan below. */
+    if (dircache_enabled() && !check_case && root_fd == AT_FDCWD && pos > 1 && unix_name[0] == '/' &&
+        !(length >= 8 && name[4] == '~' && is_legal_8dot3_name( name, length )))
+    {
+        int r = dircache_find( unix_name, pos, name, length, unix_name + pos + 1 );
+        if (r > 0)
+        {
+            unix_name[pos] = '/';
+            return STATUS_SUCCESS;
+        }
+        if (!r)
+        {
+            unix_name[pos] = 0;
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+#endif
 
     /* try a shortcut for this directory */
 
@@ -2684,7 +3557,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
     {
         unix_name[pos + ret] = 0;
-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+        if (!fstatat( root_fd, unix_name, &st, 0 ))
+        {
+#ifdef WINE_IOS
+            __atomic_add_fetch( &madeira_fc.shortcut_hits, 1, __ATOMIC_RELAXED );   /* madeira-bcd: [file-census] */
+#endif
+            return STATUS_SUCCESS;
+        }
     }
     if (check_case) goto not_found;  /* we want an exact match */
 
@@ -2698,7 +3577,11 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
+#ifdef WINE_IOS
+    if (!is_name_8_dot_3 && !(madeira_fc_case = get_dir_case_sensitivity( root_fd, unix_name ))) goto not_found;   /* madeira-bcd: [file-census] */
+#else
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+#endif
 
     /* now look for it through the directory */
 
@@ -2750,6 +3633,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
 
+#ifdef WINE_IOS
+    __atomic_add_fetch( &madeira_fc.scans, 1, __ATOMIC_RELAXED );   /* madeira-bcd: [file-census] */
+#endif
     if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
     if (!(dir = fdopendir( fd )))
     {
@@ -2760,6 +3646,9 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
+#ifdef WINE_IOS
+        __atomic_add_fetch( &madeira_fc.entries, 1, __ATOMIC_RELAXED );   /* madeira-bcd: [file-census] */
+#endif
         ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
@@ -2894,12 +3783,12 @@ static void get_redirect( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redir )
 {
     const WCHAR *name = attr->ObjectName->Buffer;
     unsigned int i, prefix_len = 0, len = attr->ObjectName->Length / sizeof(WCHAR);
-    struct thread_data *data = get_thread_data();
+
     BOOL disabled;
 
     if (!is_old_wow64()) return;
 
-    disabled = data->teb ? get_teb64( data->teb )->TlsSlots[WOW64_TLS_FILESYSREDIR] : data->filesys_redir;
+    disabled = NtCurrentTeb64()->TlsSlots[WOW64_TLS_FILESYSREDIR];
 
     if (!attr->RootDirectory)
     {
@@ -3042,16 +3931,43 @@ failed:
 static inline int get_dos_prefix_len( const UNICODE_STRING *name )
 {
     static const WCHAR dosdev_prefixW[] = {'\\','D','o','s','D','e','v','i','c','e','s','\\'};
+#ifdef WINE_IOS
+    /* madeira-bcd: GLOBALROOT DOS paths (tools/patch-wine-globalroot.py), modified 2026-10-24. */
+    static const WCHAR globalrootW[] = {'G','L','O','B','A','L','R','O','O','T','\\'};
+    unsigned int first = 0;
+#endif
+    const WCHAR *buffer = name->Buffer;
+    unsigned int len = name->Length / sizeof(WCHAR), pos = 0, prefix_len;
 
-    if (name->Length >= sizeof(nt_prefixW) &&
-        !memcmp( name->Buffer, nt_prefixW, sizeof(nt_prefixW) ))
-        return ARRAY_SIZE( nt_prefixW );
+    for (;;)
+    {
+        if (len >= ARRAY_SIZE(nt_prefixW) && !memcmp( buffer, nt_prefixW, sizeof(nt_prefixW) ))
+            prefix_len = ARRAY_SIZE(nt_prefixW);
+        else if (len >= ARRAY_SIZE(dosdev_prefixW) &&
+                 !wcsnicmp( buffer, dosdev_prefixW, ARRAY_SIZE(dosdev_prefixW) ))
+            prefix_len = ARRAY_SIZE(dosdev_prefixW);
+        else
+#ifdef WINE_IOS
+            return pos ? first : 0;  /* no DOS path behind the wrapper: the answer the old code gave */
+#else
+            return 0;
+#endif
 
-    if (name->Length >= sizeof(dosdev_prefixW) &&
-        !wcsnicmp( name->Buffer, dosdev_prefixW, ARRAY_SIZE( dosdev_prefixW )))
-        return ARRAY_SIZE( dosdev_prefixW );
-
-    return 0;
+#ifdef WINE_IOS
+        if (len >= prefix_len + ARRAY_SIZE(globalrootW) &&
+            !wcsnicmp( buffer + prefix_len, globalrootW, ARRAY_SIZE(globalrootW) ))
+        {
+            if (!pos) first = prefix_len;  /* the old answer for this name */
+            /* Keep the backslash: GLOBALROOT targets the object manager root. */
+            prefix_len += ARRAY_SIZE(globalrootW) - 1;
+            buffer += prefix_len;
+            len -= prefix_len;
+            pos += prefix_len;
+            continue;
+        }
+#endif
+        return pos + prefix_len;
+    }
 }
 
 
@@ -3285,8 +4201,14 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
         char *p;
         unix_name[pos + 1 + ret] = 0;
         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
+#ifdef WINE_IOS
+        __atomic_add_fetch( &madeira_fc.full_tries, 1, __ATOMIC_RELAXED );   /* madeira-bcd: [file-census] */
+#endif
         if (!fstatat( root_fd, unix_name, &st, 0 ))
         {
+#ifdef WINE_IOS
+            __atomic_add_fetch( &madeira_fc.full_hits, 1, __ATOMIC_RELAXED );   /* madeira-bcd: [file-census] */
+#endif
             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
             return STATUS_SUCCESS;
         }
@@ -4044,6 +4966,18 @@ static void remove_trailing_backslash( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *
  *
  * nt_name.Buffer and unix_name must be freed by caller in all cases.
  */
+#ifdef WINE_IOS
+/* madeira-bcd: hide host version plist (tools/patch-wine-hide-host-version-plist.py, round 630): the iOS host's own version file. A Windows
+ * Python's platform.mac_ver() (Ren'Py 6.99 calls it at import) found it through Wine's "absolute /path is a Unix path" rule,
+ * decided it runs on a Mac and called os.uname(), which a Windows build does not have. Exactly this one file is reported as not
+ * found; every other host path is untouched. */
+static BOOL ios_hidden_host_file( const char *unix_name, ULONG len )
+{
+    static const char hidden[] = "/System/Library/CoreServices/SystemVersion.plist";
+    return len == sizeof(hidden) - 1 && !strncasecmp( unix_name, hidden, len );
+}
+#endif
+
 NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
                                 char **unix_name_ret, UINT disposition, BOOL open_reparse )
 {
@@ -4067,6 +5001,10 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
         lenA = ntdll_wcstoumbs( name, lenW, unix_name, lenW * 3, FALSE );
         for (ULONG i = 0; i < lenA; i++) if (unix_name[i] == '\\') unix_name[i] = '/';
 
+#ifdef WINE_IOS
+        /* madeira-bcd: hide host version plist: *unix_name_ret is set, the caller frees it */
+        if (ios_hidden_host_file( unix_name, lenA )) return STATUS_OBJECT_NAME_NOT_FOUND;
+#endif
         status = find_drive_nt_root( unix_name, lenA, &buffer, disposition );
         if (buffer)
         {
@@ -4091,6 +5029,219 @@ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name
     else TRACE( "%s -> ret %x\n", debugstr_us(orig), status );
     return status;
 }
+
+
+/* BCD 2026-12-16. App-local DLL reads on iOS. */
+/* Per-session, opt-in app-local DLL reads. Included after get_nt_and_unix_names.
+ * No files are copied or changed. The normal file-id module lookup can reuse
+ * a loaded app-local image when a later request names a different directory. */
+#ifdef WINE_IOS
+
+static WCHAR madeira_dll_path_char( WCHAR c )
+{
+    if (c == '/') return '\\';
+    if (c >= 'A' && c <= 'Z') return c + ('a' - 'A');
+    return c;
+}
+
+static unsigned int madeira_dll_dos_start( const UNICODE_STRING *name )
+{
+    unsigned int start = 0, n;
+    const WCHAR *p;
+
+    if (!name || !name->Buffer || name->Length % sizeof(WCHAR)) return ~0u;
+    p = name->Buffer;
+    n = name->Length / sizeof(WCHAR);
+    if (n >= 4 && p[0] == '\\' && p[1] == '?' && p[2] == '?' && p[3] == '\\') start = 4;
+    if (n < start + 3 || !((p[start] >= 'A' && p[start] <= 'Z') ||
+                           (p[start] >= 'a' && p[start] <= 'z')) ||
+        p[start + 1] != ':' || madeira_dll_path_char(p[start + 2]) != '\\') return ~0u;
+    for (unsigned int i = start; i < n; i++) if (!p[i]) return ~0u;
+    return start;
+}
+
+static BOOL madeira_dll_alias_name_valid( const char *name, size_t length )
+{
+    if (length <= 4 || name[length - 4] != '.' ||
+        madeira_dll_path_char(name[length - 3]) != 'd' ||
+        madeira_dll_path_char(name[length - 2]) != 'l' ||
+        madeira_dll_path_char(name[length - 1]) != 'l') return FALSE;
+    for (size_t i = 0; i < length; i++)
+    {
+        unsigned char c = name[i];
+        if (c < 33 || c > 126 || strchr("<>:\"/\\|?*=", c)) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Aliases apply outside the app directory only. Refuse ambiguous directory
+ * syntax instead of redirecting an app's own initial dependency load. */
+static BOOL madeira_dll_alias_directory_valid( const WCHAR *path, unsigned int start,
+                                               unsigned int end )
+{
+    unsigned int segment = start + 3;
+    for (unsigned int i = segment; i < end; i++)
+    {
+        if (madeira_dll_path_char(path[i]) != '\\') continue;
+        if (i == segment || (i - segment == 1 && path[segment] == '.') ||
+            (i - segment == 2 && path[segment] == '.' && path[segment + 1] == '.')) return FALSE;
+        segment = i + 1;
+    }
+    return TRUE;
+}
+
+static unsigned int madeira_dll_local_path( const char *list, const UNICODE_STRING *request,
+                                           const UNICODE_STRING *image, WCHAR *out, size_t capacity )
+{
+    unsigned int rs, es, rn, en, base, dir, bn, target_length, n, i;
+    const char *entry, *target = NULL;
+    BOOL selected = FALSE;
+
+    if (!list || !*list) return 0;
+    rs = madeira_dll_dos_start( request );
+    es = madeira_dll_dos_start( image );
+    if (rs == ~0u || es == ~0u) return 0; /* no relative, pipe, Unix, or UNC paths */
+    rn = request->Length / sizeof(WCHAR);
+    en = image->Length / sizeof(WCHAR);
+    for (base = rn; base > rs && madeira_dll_path_char(request->Buffer[base - 1]) != '\\'; base--) {}
+    bn = rn - base;
+    if (bn <= 4 || request->Buffer[rn - 4] != '.' ||
+        madeira_dll_path_char(request->Buffer[rn - 3]) != 'd' ||
+        madeira_dll_path_char(request->Buffer[rn - 2]) != 'l' ||
+        madeira_dll_path_char(request->Buffer[rn - 1]) != 'l') return 0;
+    for (dir = en; dir > es && madeira_dll_path_char(image->Buffer[dir - 1]) != '\\'; dir--) {}
+    target_length = bn;
+    for (entry = list; *entry; )
+    {
+        const char *end = strchr( entry, ';' ), *next, *equal, *source_end;
+        if (!end) end = entry + strlen(entry);
+        next = *end ? end + 1 : end;
+        while (entry < end && (*entry == ' ' || *entry == '\t')) entry++;
+        while (end > entry && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        equal = memchr( entry, '=', end - entry );
+        source_end = equal ? equal : end;
+        while (source_end > entry && (source_end[-1] == ' ' || source_end[-1] == '\t')) source_end--;
+        if ((size_t)(source_end - entry) == bn)
+        {
+            for (i = 0; i < bn; i++)
+            {
+                unsigned char c = entry[i];
+                if (c < 33 || c > 126 || c == '/' || c == '\\' || c == ':' || c == '*') break;
+                if (madeira_dll_path_char(c) != madeira_dll_path_char(request->Buffer[base + i])) break;
+            }
+            if (i == bn)
+            {
+                if (equal)
+                {
+                    const char *alias = equal + 1;
+                    while (alias < end && (*alias == ' ' || *alias == '\t')) alias++;
+                    if (!madeira_dll_alias_name_valid( entry, source_end - entry ) ||
+                        !madeira_dll_alias_name_valid( alias, end - alias ))
+                    { entry = next; continue; }
+                    if (!madeira_dll_alias_directory_valid( request->Buffer, rs, base ) ||
+                        !madeira_dll_alias_directory_valid( image->Buffer, es, dir )) return 0;
+                    if (base - rs == dir - es)
+                    {
+                        for (i = 0; i < dir - es; i++)
+                            if (madeira_dll_path_char(request->Buffer[rs + i]) !=
+                                madeira_dll_path_char(image->Buffer[es + i])) break;
+                        if (i == dir - es) return 0;
+                    }
+                    target = alias;
+                    if ((size_t)(end - alias) >= 0x7fff) return 0;
+                    target_length = end - alias;
+                }
+                selected = TRUE;
+                break;
+            }
+        }
+        entry = next;
+    }
+    if (!selected) return 0;
+    n = 4 + dir - es + target_length;
+    if (n >= capacity || n >= 0x7fff) return 0;
+    out[0] = '\\'; out[1] = '?'; out[2] = '?'; out[3] = '\\';
+    memcpy( out + 4, image->Buffer + es, (dir - es) * sizeof(WCHAR) );
+    if (target)
+        for (i = 0; i < target_length; i++) out[4 + dir - es + i] = (unsigned char)target[i];
+    else memcpy( out + 4 + dir - es, request->Buffer + base, bn * sizeof(WCHAR) );
+    out[n] = 0;
+    /* A request already in the app directory needs no second translation. */
+    if (n - 4 == rn - rs)
+    {
+        for (i = 0; i < n - 4; i++)
+            if (madeira_dll_path_char(out[4 + i]) != madeira_dll_path_char(request->Buffer[rs + i])) break;
+        if (i == n - 4) return 0;
+    }
+    return n;
+}
+
+static NTSTATUS madeira_dll_read_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+                                       char **unix_name, UINT disposition, BOOL open_reparse,
+                                       ACCESS_MASK access, ULONG options )
+{
+    /* MADEIRA_DLL_LOCAL: semicolon-separated DLL filenames (including .dll),
+     * optionally source.dll=proxy.dll for requests outside the app directory.
+     * Read only, off by default. Explicit path requests use the current guest
+     * executable's directory when that selected local file exists. */
+    const char *list = getenv( "MADEIRA_DLL_LOCAL" );
+    const ACCESS_MASK writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                              FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER |
+                              GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED;
+    TEB *teb;
+    PEB *peb;
+    WCHAR path[4096];
+    unsigned int n;
+
+    if (list && *list && disposition == FILE_OPEN && !(access & writes) &&
+        !(options & (FILE_DELETE_ON_CLOSE | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)) &&
+        !attr->RootDirectory && (teb = NtCurrentTeb()) && (peb = teb->Peb) && peb->ProcessParameters &&
+        (n = madeira_dll_local_path( list, attr->ObjectName,
+                                     &peb->ProcessParameters->ImagePathName, path, ARRAY_SIZE(path) )))
+    {
+        UNICODE_STRING candidate = {n * sizeof(WCHAR), (n + 1) * sizeof(WCHAR), path};
+        OBJECT_ATTRIBUTES local = *attr;
+        NTSTATUS status;
+        struct stat st;
+
+        local.ObjectName = &candidate;
+        status = get_nt_and_unix_names( &local, nt_name, unix_name, FILE_OPEN, open_reparse );
+        if (!status && !stat( *unix_name, &st ) && S_ISREG(st.st_mode))
+        {
+            /* Translation may retain the input name. Give the caller owned
+             * storage, never the stack candidate or its UNICODE_STRING. */
+            if (!nt_name->Buffer)
+            {
+                if ((nt_name->Buffer = malloc(candidate.MaximumLength)))
+                {
+                    memcpy( nt_name->Buffer, path, candidate.MaximumLength );
+                    nt_name->Length = candidate.Length;
+                    nt_name->MaximumLength = candidate.MaximumLength;
+                }
+                else status = STATUS_NO_MEMORY;
+            }
+            if (!status)
+            {
+                static int logged;
+                if (__atomic_add_fetch( &logged, 1, __ATOMIC_RELAXED ) <= 64)
+                    dprintf( 2, "[dll-local] %s -> %s (read-only app-local override)\n",
+                             debugstr_us(attr->ObjectName), debugstr_us(nt_name) );
+                *attr = local;
+                attr->ObjectName = nt_name;
+                return STATUS_SUCCESS;
+            }
+        }
+        /* Unresolved or non-regular local candidates keep Wine's
+         * requested path. Do not leave candidate pointers in the caller. */
+        free( nt_name->Buffer );
+        free( *unix_name );
+    }
+    return get_nt_and_unix_names( attr, nt_name, unix_name, disposition, open_reparse );
+}
+
+#else
+#define madeira_dll_read_names(a,b,c,d,e,f,g) get_nt_and_unix_names(a,b,c,d,e)
+#endif
 
 
 /***********************************************************************
@@ -4310,13 +5461,172 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
     }
     SERVER_END_REQ;
     free( objattr );
+#ifdef WINE_IOS
+    /* the server may have created the file or directory */
+    if (!status && disposition != FILE_OPEN && disposition != FILE_OVERWRITE) dircache_changed();
+#endif
     return status;
 }
 
 
+#ifdef WINE_IOS
+/* madeira-bcd: [file-trace] (tools/patch-wine-file-trace.py). */
+static void madeira_file_trace( const char *what, unsigned int status, const UNICODE_STRING *nt,
+                                const OBJECT_ATTRIBUTES *attr, unsigned int disp, unsigned int access )
+{
+    static int on = -1, limit;
+    static volatile int n;
+    const WCHAR *w = NULL;
+    unsigned int wl = 0, k = 0;
+    char nb[300];
+    int i;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_FILE_TRACE" ), *l = getenv( "MADEIRA_FILE_TRACE_LIMIT" );
+        limit = l ? atoi( l ) : 4000;
+        if (limit <= 0 || limit > 100000) limit = 4000;
+        on = e && e[0] == '1';
+        if (on) dprintf( 2, "[file-trace] madeira-bcd on: every guest open / attribute query, %d lines (MADEIRA_FILE_TRACE)\n", limit );
+    }
+    if (!on || n >= limit) return;
+    if (nt && nt->Buffer) { w = nt->Buffer; wl = nt->Length / sizeof(WCHAR); }
+    else if (attr && attr->ObjectName && attr->ObjectName->Buffer)
+    { w = attr->ObjectName->Buffer; wl = attr->ObjectName->Length / sizeof(WCHAR); }
+    if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? '?' : (char)w[k]; k++; }
+    nb[k] = 0;
+    /* Madeira's own shader cache (madeira_d3d12's .msc files) is not the game's I/O and
+     * used most of the budget in the first GTA trace (log 2026-10-02 13:21:28). */
+    if (strstr( nb, "\\BCD\\ShaderCache" )) return;
+    if (status == 0xc0000034 && k > 4)
+    {
+        const char *x = nb + k - 4;
+        if ((x[0] == '.') && (x[1] | 0x20) == 'd' && (x[2] | 0x20) == 'l' && (x[3] | 0x20) == 'l') return;
+    }
+    i = __atomic_add_fetch( &n, 1, __ATOMIC_RELAXED );
+    if (i > limit) return;
+    dprintf( 2, "[file-trace] #%d %s status=0x%08x disp=%u access=0x%08x name=%s\n",
+             i, what, status, disp, access, nb );
+}
+
+/* madeira-bcd: [pipe-trace] (MADEIRA_PIPE_TRACE=1). Social Club's game <-> helper
+ * channel (\\.\pipe\chrome.rgsc_ipc_<pid>_channel_0, Chromium IPC) connects
+ * (OnChannelConnected) but the game never asks the helper for a UI (GTA logs of
+ * 2026-10-02/03). Log every NtWriteFile on a handle whose object name contains
+ * "rgsc_": who writes, how much, and the first bytes, so both directions of the
+ * exchange show up. The name is looked up once per (process, handle). */
+static void madeira_pipe_trace( HANDLE handle, const void *buffer, ULONG length )
+{
+    static int on = -1, limit, bytes = 48;
+    static volatile int n;
+    static struct { void *peb; HANDLE h; int rgsc; } cache[64];
+    static int cache_n;
+    void *peb = NtCurrentTeb()->Peb;
+    int i, k, rgsc = -1, line;
+    char hex[3 * 1024 + 1], asc[1024 + 1];
+    const unsigned char *b = buffer;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_PIPE_TRACE" ), *l = getenv( "MADEIRA_PIPE_TRACE_LIMIT" );
+        const char *nb = getenv( "MADEIRA_PIPE_TRACE_BYTES" );
+        limit = l ? atoi( l ) : 2000;
+        if (limit <= 0 || limit > 100000) limit = 2000;
+        /* bytes shown in hex per write (default 48; 16..1024). The helper's load
+         * events (type 0x10, 58..102 bytes) carry their result past byte 48. */
+        bytes = nb ? atoi( nb ) : 48;
+        if (bytes < 16 || bytes > 1024) bytes = 48;
+        on = e && e[0] == '1';
+        if (on) dprintf( 2, "[pipe-trace] madeira-bcd on: writes to rgsc_ pipes, %d lines, %d bytes (MADEIRA_PIPE_TRACE)\n", limit, bytes );
+    }
+    if (!on || n >= limit) return;
+    for (i = 0; i < cache_n; i++)
+        if (cache[i].peb == peb && cache[i].h == handle) { rgsc = cache[i].rgsc; break; }
+    if (rgsc < 0)
+    {
+        char buf[sizeof(OBJECT_NAME_INFORMATION) + 512];
+        OBJECT_NAME_INFORMATION *oni = (OBJECT_NAME_INFORMATION *)buf;
+        ULONG used = 0;
+        rgsc = 0;
+        if (!NtQueryObject( handle, ObjectNameInformation, oni, sizeof(buf), &used ) && oni->Name.Buffer)
+        {
+            const WCHAR *w = oni->Name.Buffer;
+            unsigned int wl = oni->Name.Length / sizeof(WCHAR), j;
+            for (j = 0; j + 5 <= wl && !rgsc; j++)
+                rgsc = w[j] == 'r' && w[j + 1] == 'g' && w[j + 2] == 's' && w[j + 3] == 'c' && w[j + 4] == '_';
+        }
+        if (cache_n < 64) { cache[cache_n].peb = peb; cache[cache_n].h = handle; cache[cache_n].rgsc = rgsc; cache_n++; }
+    }
+    if (!rgsc || !b) return;
+    for (k = 0; k < bytes && k < (int)length; k++) sprintf( hex + 3 * k, "%02x ", b[k] );
+    hex[3 * k] = 0;
+    for (k = 0; k < (bytes > 96 ? bytes : 96) && k < (int)length; k++) asc[k] = (b[k] < 32 || b[k] > 126) ? '.' : (char)b[k];
+    asc[k] = 0;
+    line = __atomic_add_fetch( &n, 1, __ATOMIC_RELAXED );
+    if (line > limit) return;
+    dprintf( 2, "[pipe-trace] #%d write peb=%p tid=%04x h=%p len=%u | %s| %s\n", line, peb,
+             (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), handle,
+             (unsigned int)length, hex, asc );
+}
+#endif
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
+#ifdef WINE_IOS
+/* ml487 (#78): defined next to NtReadFile, used here — forward-declare so the
+ * call below doesn't become an implicit (non-static) declaration. */
+static void ios_js_track_add( HANDLE handle, const char *unix_name );
+#endif
+
+#ifdef WINE_IOS
+/* ml665: bounded counter for the [file-fail] probe below. */
+static int ios_file_fail_logged;
+static int ios_file_wfail_logged;   /* ml669: separate budget for write/create opens */
+#endif
+
+#ifdef WINE_IOS
+/* ml733: video-stream read tracking. See the call site in NtCreateFile. */
+static HANDLE ios_video_handles[4];
+static unsigned int ios_video_reads[4], ios_video_bytes[4];
+
+static void ios_video_track_open( HANDLE h, const WCHAR *name, int len )
+{
+    int i;
+    char nm[160];
+    for (i = 0; i < 4; i++) if (!ios_video_handles[i]) break;
+    if (i == 4) return;                       /* only ever a few streams */
+    ios_video_handles[i] = h;
+    ios_video_reads[i] = ios_video_bytes[i] = 0;
+    {
+        int k, o = 0;
+        for (k = (len > 60 ? len - 60 : 0); k < len && o < (int)sizeof(nm) - 1; k++)
+            nm[o++] = (name[k] >= 0x20 && name[k] < 0x7f) ? (char)name[k] : '?';
+        nm[o] = 0;
+    }
+    ERR( "[video-io] ml733 OPEN slot=%d handle=%p ...%s\n", i, h, nm );
+}
+
+/* Called from the single read choke point for EVERY status, because end of
+ * stream and a stalled decoder are exactly the cases we need to tell apart. */
+static void ios_video_read_note( HANDLE h, unsigned int status, UINT got, LARGE_INTEGER *offset )
+{
+    int i;
+    for (i = 0; i < 4; i++) if (ios_video_handles[i] == h) break;
+    if (i == 4) return;
+    ios_video_reads[i]++;
+    ios_video_bytes[i] += got;
+    /* Log the first few, then only every 512th, but ALWAYS log a short read,
+     * a zero-byte read or a non-success status -- those are the end-of-stream
+     * signals, and sampling them away would defeat the whole probe. */
+    if (ios_video_reads[i] <= 8 || !(ios_video_reads[i] % 512) || !got || status)
+        ERR( "[video-io] ml733 slot=%d read#%u got=%u total=%uKB off=%lld status=%08x%s\n",
+             i, ios_video_reads[i], got, ios_video_bytes[i] / 1024,
+             offset ? (long long)offset->QuadPart : -1LL, status,
+             (!got || status) ? "  <-- END/ERROR" : "" );
+}
+#endif
+
 NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
                               IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size,
                               ULONG attributes, ULONG sharing, ULONG disposition,
@@ -4349,8 +5659,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
         status = file_id_to_unix_file_name( &new_attr, &unix_name, &nt_name );
         if (!status) new_attr.ObjectName = &nt_name;
     }
-    else status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
-                                         options & FILE_OPEN_REPARSE_POINT );
+    else status = madeira_dll_read_names( &new_attr, &nt_name, &unix_name, disposition,
+                                          options & FILE_OPEN_REPARSE_POINT, access, options );
 
     if (status == STATUS_BAD_DEVICE_TYPE)
     {
@@ -4370,6 +5680,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
         name_hidden = is_hidden_file( unix_name );
         status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
                                  sharing, disposition, options, ea_buffer, ea_length );
+#ifdef WINE_IOS
+        /* ml487 (#78): remember which handles are steamui *.js so NtReadFile can
+         * checksum exactly those reads — see ios_js_track_add(). */
+        if (!status) ios_js_track_add( *handle, unix_name );
+#endif
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
 
@@ -4416,6 +5731,96 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
 
  done:
+#ifdef WINE_IOS
+    /* ml733: track the video stream the cutscene decoder reads.
+     *
+     * The game plays its intro and then sits on a black screen at 60 FPS
+     * without ever loading the next context. The decoder is a native x86-64
+     * library reached by P/Invoke, so we cannot see its return values without
+     * building call-level tracing -- but every byte it consumes comes through
+     * this file layer, which we already own. Whether reads continue forever,
+     * stop at end of stream, or stop early separates "the decoder never
+     * finishes" from "it finished and the transition never ran", and that is
+     * the split worth one run.
+     *
+     * Name match only, so nothing else pays for it. */
+    if (!status && handle && *handle && attr && attr->ObjectName && attr->ObjectName->Buffer)
+    {
+        const WCHAR *b = attr->ObjectName->Buffer;
+        int n = attr->ObjectName->Length / (int)sizeof(WCHAR);
+        if (n >= 4)
+        {
+            WCHAR e3 = b[n-3] | 0x20, e2 = b[n-2] | 0x20, e1 = b[n-1] | 0x20;
+            if (b[n-4] == '.' && e3 == 'o' && e2 == 'g' && (e1 == 'v' || e1 == 'g'))
+            {
+                ios_video_track_open( *handle, b, n );
+            }
+        }
+    }
+    /* iOS-Madeira ml665: [file-fail] — we have NEVER logged a failing guest file
+     * open, and that blind spot cost several runs on Book of the Dead.
+     *
+     * Book of the Dead's stdout stream is left at _flags=0,_file=-1 -- the exact
+     * state freopen() leaves when it closes a stream and the REOPEN then fails.
+     * stderr next to it is a healthy -2 from UCRT's own no-handle path, which
+     * proves CRT init and our standard-handle setup are both correct. So the
+     * failure is a file that would not open. This names it.
+     *
+     * Bounded and failure-only: successful opens are the overwhelming majority
+     * and logging them would drown the run (and change its timing). */
+    /* ml669: SPLIT THE BUDGET. ml665's single 64-entry cap was consumed entirely
+     * by ordinary loader search-path misses (winemac.drv, winex11.drv, uxtheme,
+     * Common-Controls manifests) 1,600 lines before the game even started, so it
+     * never observed a single game file operation. Those read-only probes are
+     * expected behaviour, not failures.
+     *
+     * Writes and creates are what we actually need: Unity's _wfreopen of its log
+     * is a write-open, and its failure is what leaves stdout closed at _file=-1.
+     * Give them their own generous budget that read-only misses cannot touch. */
+    {
+        int is_write = (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE)) != 0
+                       || disposition != FILE_OPEN;
+        if (status && is_write && ios_file_wfail_logged < 192)
+        {
+            const WCHAR *w = nt_name.Buffer ? nt_name.Buffer : (attr && attr->ObjectName ? attr->ObjectName->Buffer : NULL);
+            unsigned int wl = nt_name.Buffer ? nt_name.Length / 2
+                                             : (attr && attr->ObjectName ? attr->ObjectName->Length / 2 : 0);
+            char nb[300];
+            unsigned int k = 0;
+            if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? '?' : (char)w[k]; k++; }
+            nb[k] = 0;
+            ios_file_wfail_logged++;
+            /* ml959: log the SHARE MODE too. rdr23's real blocker is a
+             * STATUS_SHARING_VIOLATION (0xc0000043) on EMP.dll's own state file
+             * %APPDATA%\\EMPRESS\\15a3.bin, opened FILE_OVERWRITE_IF for write --
+             * which is why that file sits at 0 bytes on disk. A sharing
+             * violation means a conflicting open handle exists, and without the
+             * requested share mode there is no way to tell whether wineserver's
+             * verdict is correct (a genuinely exclusive holder) or whether we
+             * are rejecting an open Windows would allow. */
+            dprintf( 2, "[file-wfail] ml669 #%d status=0x%08x disp=%u access=0x%08x sharing=0x%08x "
+                     "options=0x%08x unix=%s name=%s\n",
+                     ios_file_wfail_logged, status, disposition, access, sharing, options,
+                     unix_name ? unix_name : "(none)", nb );
+        }
+    }
+    madeira_file_trace( "open", status, &nt_name, attr, disposition, access );
+    if (status && ios_file_fail_logged < 64)
+    {
+        const WCHAR *w = nt_name.Buffer ? nt_name.Buffer : (attr && attr->ObjectName ? attr->ObjectName->Buffer : NULL);
+        unsigned int wl = nt_name.Buffer ? nt_name.Length / 2
+                                         : (attr && attr->ObjectName ? attr->ObjectName->Length / 2 : 0);
+        char nb[300];
+        unsigned int k = 0;
+        if (w) while (k < wl && k < sizeof(nb) - 1) { nb[k] = (w[k] < 32 || w[k] > 126) ? '?' : (char)w[k]; k++; }
+        nb[k] = 0;
+        ios_file_fail_logged++;
+        dprintf( 2, "[file-fail] ml665 #%d NtCreateFile status=0x%08x disp=%u access=0x%08x "
+                 "options=0x%08x unix=%s name=%s\n",
+                 ios_file_fail_logged, status, disposition, access, options,
+                 unix_name ? unix_name : "(none)", nb );
+    }
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return io->Status = status;
@@ -4556,7 +5961,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
     OBJECT_ATTRIBUTES new_attr = *attr;
     HANDLE file;
 
-    status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+    status = madeira_dll_read_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE, FILE_READ_ATTRIBUTES, 0 );
     if (status == STATUS_BAD_DEVICE_TYPE &&
         !(status = server_open_file_object( &file, 0, &new_attr, 0, 0 )))
     {
@@ -4577,6 +5982,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
             fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+#ifdef WINE_IOS
+    madeira_file_trace( "attr", status, nt_name.Buffer ? &nt_name : NULL, attr, 0, 0 );
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return status;
@@ -4593,7 +6001,7 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
     UNICODE_STRING nt_name;
     OBJECT_ATTRIBUTES new_attr = *attr;
 
-    if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+    if (!(status = madeira_dll_read_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE, FILE_READ_ATTRIBUTES, 0 )))
     {
         ULONG attributes;
         struct stat st;
@@ -4606,11 +6014,108 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
             status = fill_file_info( &st, attributes, info, FileBasicInformation );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+#ifdef WINE_IOS
+    madeira_file_trace( "attr", status, nt_name.Buffer ? &nt_name : NULL, attr, 0, 0 );
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return status;
 }
 
+
+#ifdef WINE_IOS
+/***********************************************************************
+ *           ios_wow_volume_serial
+ *
+ * iOS-Madeira: a volume serial for a WoW64 caller on a host without a mount
+ * manager, where FileFsVolumeInformation otherwise fails with
+ * STATUS_NOT_IMPLEMENTED (and GetVolumeInformation with it) and
+ * FileIdInformation reports serial 0.  32-bit installers and programs of that
+ * era commonly insist on a serial.
+ *
+ * The value is random, generated once per prefix and stored in
+ * $WINEPREFIX/.madeira-volume-serial, so it is stable across relaunches and
+ * app updates and never derived from container paths.  The drive letter is
+ * mixed in so that two drive letters get different serials.  0 and ~0 are
+ * never returned.  64-bit callers never get here: they keep upstream's
+ * answers exactly.
+ */
+static DWORD ios_wow_volume_serial( WCHAR letter )
+{
+    static DWORD prefix_serial;
+    DWORD base = __atomic_load_n( &prefix_serial, __ATOMIC_RELAXED ), h;
+    unsigned int i;
+
+    if (!base && config_dir)
+    {
+        char *path = malloc( strlen( config_dir ) + sizeof("/.madeira-volume-serial") );
+        char buf[16];
+        int fd, len;
+
+        if (!path) return 0;
+        strcpy( path, config_dir );
+        strcat( path, "/.madeira-volume-serial" );
+        if ((fd = open( path, O_RDONLY )) >= 0)
+        {
+            if ((len = read( fd, buf, sizeof(buf) - 1 )) > 0)
+            {
+                buf[len] = 0;
+                base = strtoul( buf, NULL, 16 );
+            }
+            close( fd );
+        }
+        if (!base)
+        {
+            do base = arc4random(); while (!base || base == ~0u);
+            if ((fd = open( path, O_WRONLY | O_CREAT | O_EXCL, 0600 )) >= 0)
+            {
+                len = snprintf( buf, sizeof(buf), "%08x\n", (unsigned int)base );
+                if (write( fd, buf, len ) != len) WARN( "short write to %s\n", debugstr_a(path) );
+                close( fd );
+            }
+            else if (errno == EEXIST && (fd = open( path, O_RDONLY )) >= 0)
+            {
+                /* another thread or process created it first: use its value */
+                if ((len = read( fd, buf, sizeof(buf) - 1 )) > 0)
+                {
+                    DWORD other;
+                    buf[len] = 0;
+                    if ((other = strtoul( buf, NULL, 16 ))) base = other;
+                }
+                close( fd );
+            }
+        }
+        free( path );
+        __atomic_store_n( &prefix_serial, base, __ATOMIC_RELAXED );
+    }
+    if (!base) return 0;
+    h = 2166136261u;   /* FNV-1a over the stored value and the drive letter */
+    for (i = 0; i < 4; i++) { h ^= (base >> (i * 8)) & 0xff; h *= 16777619u; }
+    h ^= (unsigned char)letter; h *= 16777619u;
+    if (!h || h == ~0u) h = base;
+    return h;
+}
+#endif
+
+#ifdef WINE_IOS
+/* madeira-bcd: madeira_fd_stat_only (tools/patch-wine-file-info-fstat.py). The size,
+ * index and end-of-file classes never use the attributes fd_get_file_info reads from
+ * extended attributes, and it fails only when its fstat fails: fstat alone answers them
+ * the same, without two xattr reads per query. MADEIRA_FILE_INFO_FULL=1 restores the call. */
+static int madeira_fd_stat_only( HANDLE handle, int fd, unsigned int options, struct stat *st, ULONG *attr )
+{
+    static int full = -1;
+
+    if (full < 0)
+    {
+        const char *e = getenv( "MADEIRA_FILE_INFO_FULL" );
+        full = e && e[0] == '1';
+    }
+    if (full) return fd_get_file_info( handle, fd, options, st, attr, NULL );
+    *attr = 0;
+    return fstat( fd, st );
+}
+#endif
 
 /******************************************************************************
  *              NtQueryInformationFile   (NTDLL.@)
@@ -4739,7 +6244,11 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         {
             FILE_STANDARD_INFORMATION *info = ptr;
 
+#ifdef WINE_IOS
+            if (madeira_fd_stat_only( handle, fd, options, &st, &attr ) == -1)
+#else
             if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+#endif
                 status = errno_to_status( errno );
             else
             {
@@ -4757,7 +6266,11 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         break;
     case FileInternalInformation:
+#ifdef WINE_IOS
+        if (madeira_fd_stat_only( handle, fd, options, &st, &attr ) == -1)
+#else
         if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+#endif
             status = errno_to_status( errno );
         else
             fill_file_info( &st, attr, ptr, class );
@@ -4769,7 +6282,11 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         break;
     case FileEndOfFileInformation:
+#ifdef WINE_IOS
+        if (madeira_fd_stat_only( handle, fd, options, &st, &attr ) == -1)
+#else
         if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+#endif
             status = errno_to_status( errno );
         else
             fill_file_info( &st, attr, ptr, class );
@@ -4820,6 +6337,10 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             info->VolumeSerialNumber = 0;
             if (!get_mountmgr_fs_info( handle, fd, &drive, sizeof(drive) ))
                 info->VolumeSerialNumber = drive.serial;
+#ifdef WINE_IOS
+            else if (NtCurrentTeb()->WowTebOffset)   /* WoW64 callers only, see ios_wow_volume_serial */
+                info->VolumeSerialNumber = ios_wow_volume_serial( drive.letter );
+#endif
             memset( &info->FileId, 0, sizeof(info->FileId) );
             *(ULONGLONG *)&info->FileId = st.st_ino;
         }
@@ -5188,7 +6709,7 @@ void release_fileio( struct async_fileio *io )
     }
 }
 
-struct async_fileio *alloc_fileio( DWORD size, async_callback_t callback )
+struct async_fileio *alloc_fileio( DWORD size, async_callback_t callback, HANDLE handle )
 {
     /* first free remaining previous fileinfos */
     struct async_fileio *io = InterlockedExchangePointer( (void **)&fileio_freelist, NULL );
@@ -5201,7 +6722,10 @@ struct async_fileio *alloc_fileio( DWORD size, async_callback_t callback )
     }
 
     if ((io = malloc( size )))
+    {
         io->callback = callback;
+        io->handle = handle;
+    }
     return io;
 }
 
@@ -5410,6 +6934,32 @@ static BOOL async_write_proc( void *user, ULONG_PTR *info, unsigned int *status 
     return TRUE;
 }
 
+#ifdef WINE_IOS
+/* iOS: a session contains native and WoW64 pseudo-processes at the same time.
+ * The loader temporarily clears wow_peb while booting a child, and otherwise
+ * leaves it pointing at the last WoW64 child, so neither value identifies the
+ * CALLER's I/O ABI (an I/O status block must be written in the layout of the
+ * process that owns it).  The guest-window base of the calling pseudo-process
+ * does: nonzero exactly for WoW64 callers.  Used by in_wow64_call() through a
+ * weak reference (unix_private.h).  In a session without 32-bit processes both
+ * answers are FALSE for every caller.  MADEIRA_IO_STATUS_OWNER=0 restores the
+ * session-wide answer. */
+BOOL ios_in_wow64_call(void)
+{
+    static int enabled = -1;
+    int mode = __atomic_load_n( &enabled, __ATOMIC_RELAXED );
+
+    if (mode < 0)
+    {
+        const char *env = getenv( "MADEIRA_IO_STATUS_OWNER" );
+        mode = !(env && env[0] == '0');
+        __atomic_store_n( &enabled, mode, __ATOMIC_RELAXED );
+    }
+    if (!mode || !ios_wow_base) return is_win64 && is_wow64();
+    return is_win64 && ios_wow_host_base() != 0;
+}
+#endif
+
 static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info, unsigned int options )
 {
     if (in_wow64_call() && !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
@@ -5434,7 +6984,7 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
     struct async_irp *async;
     unsigned int status;
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, NULL )))
         return STATUS_NO_MEMORY;
 
     SERVER_START_REQ( open_file_object )
@@ -5469,7 +7019,7 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     HANDLE wait_handle;
     ULONG options;
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
         return STATUS_NO_MEMORY;
 
     async->buffer  = buffer;
@@ -5504,7 +7054,7 @@ static unsigned int server_write_file( HANDLE handle, HANDLE event, PIO_APC_ROUT
     HANDLE wait_handle;
     ULONG options;
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
         return STATUS_NO_MEMORY;
 
     async->buffer  = NULL;
@@ -5544,7 +7094,7 @@ static NTSTATUS ioctl_scsi_pass_through_direct( HANDLE handle, HANDLE event,
     HANDLE wait_handle;
     ULONG options;
 
-    if (!(fileio = alloc_fileio( sizeof(*async), scsi_pass_through_direct_completion )))
+    if (!(fileio = alloc_fileio( sizeof(*async), scsi_pass_through_direct_completion, handle )))
         return STATUS_NO_MEMORY;
     async = CONTAINING_RECORD( fileio, struct async_scsi_pass_through_direct, io );
     async->orig_input = in_buffer;
@@ -5628,7 +7178,7 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
     if (code == IOCTL_SCSI_PASS_THROUGH_DIRECT)
         return ioctl_scsi_pass_through_direct( handle, event, apc, apc_context, io, in_buffer, in_size, out_buffer, out_size );
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
         return STATUS_NO_MEMORY;
     async->buffer  = out_buffer;
     async->size    = out_size;
@@ -5777,7 +7327,7 @@ static unsigned int register_async_file_read( HANDLE handle, HANDLE event,
     struct async_fileio_read *fileio;
     unsigned int status;
 
-    if (!(fileio = (struct async_fileio_read *)alloc_fileio( sizeof(*fileio), async_read_proc )))
+    if (!(fileio = (struct async_fileio_read *)alloc_fileio( sizeof(*fileio), async_read_proc, handle )))
         return STATUS_NO_MEMORY;
 
     fileio->handle = handle;
@@ -5874,6 +7424,176 @@ static unsigned int set_pending_write( HANDLE device )
 /******************************************************************************
  *              NtReadFile   (NTDLL.@)
  */
+#ifdef WINE_IOS
+/* iOS-Madeira ml487 (#78): the steamloopback JS-boot lottery. Roughly half of all
+ * runs die because Steam's UI JavaScript arrives corrupt — `SyntaxError:
+ * Invalid or unexpected token` in library.js (whole run lost, no dial, no retry
+ * path), or a partial hit where a lazily-loaded chunk fails (`ChunkLoadError:
+ * Loading chunk 2664 failed`) and the login form renders with NO TEXT. The
+ * files on disk are provably clean (node --check, 0 NULs), so the corruption
+ * happens somewhere between the file and V8.
+ *
+ * This instruments the ONE boundary we own: the bytes NtReadFile hands back.
+ * Every read of a steamui *.js file logs offset/length/result, an FNV-1a
+ * checksum of the returned bytes, and the head/tail bytes (head/tail catch an
+ * offset skew, which is the shape a webpack 'NNNNN:' token error implies).
+ *
+ * Reading the result: re-read the same file offline, compute the same checksum
+ * per range, and compare. Checksums MATCH  => our read path is honest and the
+ * corruption is downstream (scheme handler -> mojo pipe -> V8). Checksums
+ * DIFFER, or head/tail are shifted => the defect is ours and this names the
+ * exact offset. Either way the coin-flip becomes an address. */
+/* ml488 CORRECTION: keying purely on HANDLE was WRONG — Windows recycles handle
+ * numbers, so after a tracked .js was closed its handle value was reused for a
+ * Chromium SQLite db and every read of THAT file was logged as library.js. The
+ * ml487 run produced 8 such lines (head=53514c69 = "SQLi", plus off=24 len=16
+ * header-field reads) and the verifier duly called them corruption. They were
+ * not. Identity is now (dev, ino), captured by stat() at open and re-checked
+ * with fstat() on the unix fd at read time, so a recycled handle can never be
+ * mistaken for the file we meant to watch. */
+#define IOS_JSTRACK_MAX 64
+/* ml530 (#78): + the fields needed to arm srcwatch on the ASSEMBLED buffer.
+ * Arming on a single read is useless — Steam reads this file in ~31 chunks, so
+ * the first chunk's buffer is either refilled (noise) or only covers 1/31 of the
+ * source. What we want is the whole thing, once the last byte has landed. */
+static struct { HANDLE handle; dev_t dev; ino_t ino; char name[40];
+                off_t size, got; uintptr_t lo, hi, last_end;
+                int gaps, armed; } ios_js_track[IOS_JSTRACK_MAX];
+static unsigned int ios_js_track_n;
+static int ios_js_track_any;
+static pthread_mutex_t ios_js_track_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ios_js_track_add( HANDLE handle, const char *unix_name )
+{
+    const char *base, *dot;
+    struct stat st;
+
+    if (!unix_name || !handle) return;
+    if (!strstr( unix_name, "steamui" )) return;
+    dot = strrchr( unix_name, '.' );
+    if (!dot || strcmp( dot, ".js" )) return;
+    if (stat( unix_name, &st ) == -1) return;
+
+    base = strrchr( unix_name, '/' );
+    base = base ? base + 1 : unix_name;
+
+    pthread_mutex_lock( &ios_js_track_lock );
+    if (ios_js_track_n < IOS_JSTRACK_MAX)
+    {
+        unsigned int i = ios_js_track_n;
+        ios_js_track[i].handle = handle;
+        ios_js_track[i].dev = st.st_dev;
+        ios_js_track[i].ino = st.st_ino;
+        ios_js_track[i].size = st.st_size;
+        ios_js_track[i].got = 0;
+        ios_js_track[i].gaps = 0;
+        ios_js_track[i].armed = 0;
+        snprintf( ios_js_track[i].name, sizeof(ios_js_track[i].name), "%s", base );
+        ios_js_track_n = i + 1;
+        ios_js_track_any = 1;
+        dprintf( 2, "[js-open] %s handle=%p ino=%llu size=%llu rev=ml488\n", ios_js_track[i].name,
+                 handle, (unsigned long long)st.st_ino, (unsigned long long)st.st_size );
+    }
+    pthread_mutex_unlock( &ios_js_track_lock );
+}
+
+/* Returns the tracked name only when the fd STILL refers to the same file. */
+static int ios_js_track_find( HANDLE handle, int unix_fd )
+{
+    struct stat st;
+    unsigned int i;
+
+    if (!ios_js_track_any) return -1;   /* fast path: costs one load per read */
+    for (i = 0; i < ios_js_track_n; i++)
+    {
+        if (ios_js_track[i].handle != handle) continue;
+        if (unix_fd < 0 || fstat( unix_fd, &st ) == -1) return -1;
+        if (st.st_dev != ios_js_track[i].dev || st.st_ino != ios_js_track[i].ino)
+        {
+            static int recycled_logged;
+            if (recycled_logged < 8)
+            {
+                recycled_logged++;
+                dprintf( 2, "[js-recycle] handle=%p was %s, now ino=%llu — not logging (rev=ml488)\n",
+                         handle, ios_js_track[i].name, (unsigned long long)st.st_ino );
+            }
+            return -1;
+        }
+        return (int)i;
+    }
+    return -1;
+}
+
+static void ios_js_read_note( HANDLE handle, int unix_fd, const void *buffer, ULONG want, UINT got,
+                              const LARGE_INTEGER *offset )
+{
+    static int reads_logged;
+    const unsigned char *p = buffer;
+    const char *name;
+    unsigned int sum = 2166136261u;
+    UINT i;
+    int idx;
+
+    if (!got) return;
+    if ((idx = ios_js_track_find( handle, unix_fd )) < 0) return;
+    name = ios_js_track[idx].name;
+
+    /* ml530 (#78): accumulate this file's reads and, once the last byte has
+     * landed, write-protect the assembled buffer so the next writer to it
+     * identifies itself. Our reads deliver this file byte-perfect (ml489:
+     * 73/73 MATCH, the failing file 100% verified) yet V8 reports
+     * `SyntaxError: Invalid or unexpected token` on it — so the damage happens
+     * after the read, and any write here is the corrupter.
+     *
+     * Only arm on a genuinely CONTIGUOUS assembly (gaps==0 and span==size):
+     * if Steam read into a reused chunk buffer, lo..hi would be a small window
+     * that later reads legitimately rewrite, and every fault would be noise. */
+    {
+        uintptr_t b0 = (uintptr_t)buffer, b1 = b0 + got;
+        if (!ios_js_track[idx].got) { ios_js_track[idx].lo = b0; ios_js_track[idx].hi = b1; }
+        else
+        {
+            if (b0 < ios_js_track[idx].lo) ios_js_track[idx].lo = b0;
+            if (b1 > ios_js_track[idx].hi) ios_js_track[idx].hi = b1;
+            if (b0 != ios_js_track[idx].last_end) ios_js_track[idx].gaps++;
+        }
+        ios_js_track[idx].last_end = b1;
+        ios_js_track[idx].got += got;
+
+        if (!ios_js_track[idx].armed && ios_js_track[idx].size &&
+            ios_js_track[idx].got >= ios_js_track[idx].size)
+        {
+            unsigned long long span = (unsigned long long)(ios_js_track[idx].hi - ios_js_track[idx].lo);
+            ios_js_track[idx].armed = 1;
+            if (!ios_js_track[idx].gaps && span == (unsigned long long)ios_js_track[idx].size)
+            {
+                extern void ios_srcwatch_arm_for( const void *bits, unsigned long len, const char *tag );
+                dprintf( 2, "[js-watch] %s fully read (%llu B, contiguous at %p) — arming srcwatch rev=ml530\n",
+                         name, span, (void *)ios_js_track[idx].lo );
+                ios_srcwatch_arm_for( (const void *)ios_js_track[idx].lo, (unsigned long)span, "js" );
+            }
+            else
+                dprintf( 2, "[js-watch] %s fully read but NOT contiguous (gaps=%d span=%llu size=%llu) "
+                            "— chunk buffer reused, not arming rev=ml530\n",
+                         name, ios_js_track[idx].gaps, span,
+                         (unsigned long long)ios_js_track[idx].size );
+        }
+    }
+
+    if (reads_logged >= 512) return;
+    reads_logged++;
+
+    for (i = 0; i < got; i++) { sum ^= p[i]; sum *= 16777619u; }
+
+    dprintf( 2, "[js-read] %s off=%lld want=%u got=%u sum=%08x head=%02x%02x%02x%02x "
+                "tail=%02x%02x%02x%02x rev=ml488\n",
+             name, offset ? (long long)offset->QuadPart : -1LL, (unsigned)want, (unsigned)got, sum,
+             p[0], got > 1 ? p[1] : 0, got > 2 ? p[2] : 0, got > 3 ? p[3] : 0,
+             got >= 4 ? p[got-4] : 0, got >= 3 ? p[got-3] : 0,
+             got >= 2 ? p[got-2] : 0, p[got-1] );
+}
+#endif
+
 NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
                             IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                             LARGE_INTEGER *offset, ULONG *key )
@@ -5897,6 +7617,60 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
 
     if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+
+#ifdef WINE_IOS
+    /* ml955: WHAT IS THE ANTI-TAMPER BLOCKING READ ON?
+     *
+     * Measured: with the sub-floor work in place a game's protection layer sits
+     * for the whole run in kernelbase!ReadFile+0xac at 0% CPU, called from its
+     * own low-address code. Its spawned launcher is still alive, so this is not
+     * a read on a dead peer's handle. The handle is the missing fact, and each
+     * answer points somewhere different -- a socket implies online
+     * authentication, a pipe implies launcher IPC, a plain file implies
+     * something about the install.
+     *
+     * server_get_unix_fd above already returns the SERVER'S object type, so the
+     * classification is free -- no extra round trip, no fstat.
+     *
+     * Keyed on the HANDLE, one line each, not a flat call cap: Wine performs
+     * thousands of reads during startup and a flat budget is spent long before
+     * the interesting handle appears. (That exact mistake cost a run earlier in
+     * this investigation -- probe the value in question, not the call count.) */
+    {
+        static HANDLE ml955_seen[48];
+        static int ml955_n;
+        int ml955_i, ml955_dup = 0;
+
+        for (ml955_i = 0; ml955_i < ml955_n; ml955_i++)
+            if (ml955_seen[ml955_i] == handle) { ml955_dup = 1; break; }
+        if (!ml955_dup && ml955_n < (int)(sizeof(ml955_seen)/sizeof(ml955_seen[0])))
+        {
+            /* ml955 fix: this table was invented, not read. enum server_fd_type
+             * (include/wine/server_protocol.h) has no PIPE and no MAILSLOT --
+             * it is INVALID, FILE, DIR, SOCKET, SERIAL, CHAR, DEVICE -- so the
+             * old table reported CHAR as "PIPE" and DEVICE as "MAILSLOT".
+             * Indexed by the enum constants so it cannot drift again. Note a
+             * named pipe end reports FD_TYPE_DEVICE (server/named_pipe.c), and
+             * an fd class names neither the peer nor any protocol. */
+            static const char *ml955_types[FD_TYPE_NB_TYPES];
+            ml955_types[FD_TYPE_INVALID] = "INVALID";
+            ml955_types[FD_TYPE_FILE]    = "FILE";
+            ml955_types[FD_TYPE_DIR]     = "DIR";
+            ml955_types[FD_TYPE_SOCKET]  = "SOCKET";
+            ml955_types[FD_TYPE_SERIAL]  = "SERIAL";
+            ml955_types[FD_TYPE_CHAR]    = "CHAR";
+            ml955_types[FD_TYPE_DEVICE]  = "DEVICE";
+            ml955_seen[ml955_n++] = handle;
+            ERR( "ml955 [read-src] #%d handle=%p type=%s(%d) options=%08x len=%u offset=%s%I64x async=%d\n",
+                 ml955_n, handle,
+                 ((int)type >= 0 && (int)type < FD_TYPE_NB_TYPES && ml955_types[(int)type])
+                     ? ml955_types[(int)type] : "?",
+                 (int)type, options, length,
+                 offset ? "" : "(none) ", offset ? offset->QuadPart : 0,
+                 !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) );
+        }
+    }
+#endif
 
     if (status == STATUS_BAD_DEVICE_TYPE)
         return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
@@ -6047,6 +7821,12 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     }
 
 done:
+#ifdef WINE_IOS
+    /* ml487 (#78): single choke point — every read path above reaches here. */
+    if (status == STATUS_SUCCESS && total)
+        ios_js_read_note( handle, unix_handle, buffer, length, total, offset );
+    ios_video_read_note( handle, status, total, offset );
+#endif
     send_completion = cvalue != 0;
 
 err:
@@ -6107,11 +7887,13 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 
     while (length)
     {
+        /* as in NtReadFile: virtual_locked_* also fill buffers the kernel cannot write directly */
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
-            result = pread( unix_handle, (char *)segments->Buffer + pos,
-                            min( length - pos, page_size - pos ), offset->QuadPart + total );
+            result = virtual_locked_pread( unix_handle, (char *)segments->Buffer + pos,
+                                           min( length - pos, page_size - pos ), offset->QuadPart + total );
         else
-            result = read( unix_handle, (char *)segments->Buffer + pos, min( length - pos, page_size - pos ) );
+            result = virtual_locked_read( unix_handle, (char *)segments->Buffer + pos,
+                                          min( length - pos, page_size - pos ) );
 
         if (result == -1)
         {
@@ -6150,6 +7932,390 @@ error:
 }
 
 
+#ifdef WINE_IOS
+/* madeira-bcd: [guest-log] mirror (tools/patch-wine-guest-log.py). */
+/* guest-log-test:begin (tests/host/check-guest-log.py compiles this region) */
+static int ios_guest_log_fd_path( int fd, char *path, size_t size )
+{
+#ifdef F_GETPATH
+    (void)size;   /* F_GETPATH writes at most MAXPATHLEN (PATH_MAX) bytes */
+    return fcntl( fd, F_GETPATH, path ) != -1;
+#else
+    char link[64];
+    ssize_t n;
+    snprintf( link, sizeof(link), "/proc/self/fd/%d", fd );
+    if ((n = readlink( link, path, size - 1 )) < 0) return 0;
+    path[n] = 0;
+    return 1;
+#endif
+}
+
+static int ios_guest_log_keep( const char *line, size_t len )
+{
+    static const char *const words[] =
+    {
+        "error", "fail", "exception", "unsupported", "not supported", "gpu", "driver",
+        "adapter", "graphics", "monitor", "display", "nvapi", "nvidia",
+    };
+    char lower[320], *tag;
+    size_t i;
+
+    if (len >= sizeof(lower)) len = sizeof(lower) - 1;
+    for (i = 0; i < len; i++)
+        lower[i] = line[i] >= 'A' && line[i] <= 'Z' ? line[i] + ('a' - 'A') : line[i];
+    lower[len] = 0;
+    /* madeira-bcd: [guest-log] tag (tools/patch-wine-guest-log-tag.py): Rockstar's launcher.log tags every
+     * non-error line "[DISPLAY]", a log level; as the word "display" it used up the whole budget. */
+    for (tag = lower; (tag = strstr( tag, "[display]" )); tag += 9) memset( tag, ' ', 9 );
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (strstr( lower, words[i] )) return 1;
+    return 0;
+}
+
+/* madeira-bcd: [guest-log] trace (tools/patch-wine-guest-log-trace.py, round 624, Blasphemous JPZBGJ): a managed stack frame
+ * ("  at A.B () [0x00000] in <filename unknown>:0", .NET's "   at A.B()") or Unity's "(Filename: ... Line: N)" after a trace, and an
+ * exception line that starts one ("NullReferenceException: ...", "... unhandled exception: ..."). */
+static int ios_guest_log_frame( const char *line, size_t len )
+{
+    size_t i = 0;
+
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i && len - i >= 3 && line[i] == 'a' && line[i + 1] == 't' && line[i + 2] == ' ') return 1;
+    return len >= 10 && !strncmp( line, "(Filename:", 10 );
+}
+
+static int ios_guest_log_exception( const char *line, size_t len )
+{
+    size_t i;
+
+    for (i = 0; i + 10 <= len; i++)
+        if (!strncasecmp( line + i, "exception:", 10 )) return 1;
+    return 0;
+}
+
+/* 1: a frame of the trace that follows an exception line, kept although it has no keyword (12 after each exception line, 36 a
+ * process, still inside the line budget). Any other line ends the trace; an exception line (kept by its keyword) starts a new one. */
+static int ios_guest_log_trace( const char *line, size_t len )
+{
+    static unsigned int trace_left, trace_total;
+
+    if (__atomic_load_n( &trace_left, __ATOMIC_RELAXED ) && ios_guest_log_frame( line, len )
+        && __atomic_add_fetch( &trace_total, 1, __ATOMIC_RELAXED ) <= 36)
+    {
+        __atomic_sub_fetch( &trace_left, 1, __ATOMIC_RELAXED );
+        return 1;
+    }
+    __atomic_store_n( &trace_left, ios_guest_log_exception( line, len ) ? 12 : 0, __ATOMIC_RELAXED );
+    return 0;
+}
+
+/* madeira-bcd: [guest-log] account names redacted (tools/patch-wine-guest-log-redact.py, round 630): a launcher's own log names the
+ * player's accounts (Rockstar's launcher.log); the line is kept up to the word that names the account, so an uploaded log never
+ * holds the name. Returns 1 when the line was cut. */
+static int ios_guest_log_redact( const char *line, size_t *shown )
+{
+    static const char *const marks[] = { "Steam user:", "Saved profile for", "Signed in online to profile:", "Gamer:", "handle=SC ",
+                                         "Signed in as", "Logged in as", "Username:", "UserName:", "username=", "Nickname:",
+                                         "Display name:", "Account name:" };
+    size_t best = *shown, k, i, ml;
+    int hit = 0;
+
+    for (k = 0; k < sizeof(marks) / sizeof(marks[0]); k++)
+    {
+        ml = strlen( marks[k] );
+        for (i = 0; i + ml <= *shown; i++)
+        {
+            if (memcmp( line + i, marks[k], ml )) continue;
+            if (i + ml < best) best = i + ml;
+            hit = 1;
+            break;
+        }
+    }
+    if (hit) *shown = best;
+    return hit;
+}
+
+/* madeira-bcd: [guest-log] secrets redacted (tools/patch-wine-guest-log-secrets.py, build 632; upstream Madeira's wine commit ac5faff18): the value of a NAME=value
+ * whose name ends in password, token or secret (any case) is written as <redacted>; a store's one-use sign-in code is on a launcher's logged
+ * command line. The value ends at a space, a tab, a double quote or an ampersand. Returns the length written to dst (at most capacity - 1). */
+static unsigned int ios_guest_log_secrets( const char *src, unsigned int len, char *dst, unsigned int capacity )
+{
+    static const char *const keys[] = { "password=", "token=", "secret=" };
+    unsigned int i = 0, o = 0, k;
+
+    while (i < len && o + 1 < capacity)
+    {
+        for (k = 0; k < sizeof(keys) / sizeof(keys[0]); k++)
+        {
+            unsigned int kl = strlen( keys[k] ), j;
+            if (i + kl > len) continue;
+            for (j = 0; j < kl; j++)
+            {
+                char c = src[i + j];
+                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (c != keys[k][j]) break;
+            }
+            if (j == kl) break;
+        }
+        if (k == sizeof(keys) / sizeof(keys[0]))
+        {
+            dst[o++] = src[i++];
+            continue;
+        }
+        {
+            static const char mask[] = "<redacted>";
+            unsigned int kl = strlen( keys[k] ), m;
+            for (m = 0; m < kl && o + 1 < capacity; m++) dst[o++] = src[i++];
+            for (m = 0; mask[m] && o + 1 < capacity; m++) dst[o++] = mask[m];
+            while (i < len && src[i] != ' ' && src[i] != '\t' && src[i] != '"' && src[i] != '&') i++;
+        }
+    }
+    dst[o] = 0;
+    return o;
+}
+
+/* A BOM can be its own NtWriteFile call. Without one, require several ASCII
+ * code units with the correct zero-byte layout before considering UTF-16.
+ * Validate the whole bounded input, including text beyond the output limit;
+ * do not reinterpret arbitrary NUL-containing writes as text. No fd state is
+ * cached, so descriptor reuse and different writers cannot mix encodings. */
+static int ios_guest_log_utf16( const unsigned char *src, unsigned int n,
+                              int clipped, char *dst, unsigned int capacity )
+{
+    unsigned int i, start = 0, ascii_le = 0, ascii_be = 0, written = 0;
+    int endian = 0, full = 0;
+
+    if (n < 2 || (n & 1)) return -1;
+    if (src[0] == 0xff && src[1] == 0xfe) { endian = 1; start = 2; }
+    else if (src[0] == 0xfe && src[1] == 0xff) { endian = 2; start = 2; }
+    else
+    {
+        for (i = 0; i < n; i += 2)
+        {
+            unsigned int a = src[i], b = src[i + 1];
+            if (!b && ((a >= 32 && a <= 126) || a == '\n' || a == '\r' || a == '\t')) ascii_le++;
+            if (!a && ((b >= 32 && b <= 126) || b == '\n' || b == '\r' || b == '\t')) ascii_be++;
+        }
+        if (ascii_le >= 4 && ascii_le >= (n / 2) - (n / 2) / 4) endian = 1;
+        else if (ascii_be >= 4 && ascii_be >= (n / 2) - (n / 2) / 4) endian = 2;
+        else return -1;
+    }
+    for (i = start; i < n; i += 2)
+    {
+        unsigned int c = endian == 1 ? src[i] | (src[i + 1] << 8) : (src[i] << 8) | src[i + 1];
+        unsigned int bytes;
+        if ((c < 32 && c != '\n' && c != '\r' && c != '\t') || (c >= 127 && c <= 159)) return -1;
+        if (c >= 0xd800 && c <= 0xdbff)
+        {
+            unsigned int low;
+            if (i + 3 >= n)
+            {
+                if (clipped) break; /* bounded prefix ended between a surrogate pair */
+                return -1;
+            }
+            low = endian == 1 ? src[i + 2] | (src[i + 3] << 8) : (src[i + 2] << 8) | src[i + 3];
+            if (low < 0xdc00 || low > 0xdfff) return -1;
+            c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+            i += 2;
+        }
+        else if (c >= 0xdc00 && c <= 0xdfff) return -1;
+        if (c == 0xfffe || c == 0xffff) return -1;
+        bytes = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (full || bytes > capacity - written) { full = 1; continue; }
+        if (bytes == 1) dst[written++] = c;
+        else
+        {
+            if (bytes == 2) dst[written++] = 0xc0 | (c >> 6);
+            else if (bytes == 3)
+            {
+                dst[written++] = 0xe0 | (c >> 12);
+                dst[written++] = 0x80 | ((c >> 6) & 0x3f);
+            }
+            else
+            {
+                dst[written++] = 0xf0 | (c >> 18);
+                dst[written++] = 0x80 | ((c >> 12) & 0x3f);
+                dst[written++] = 0x80 | ((c >> 6) & 0x3f);
+            }
+            dst[written++] = 0x80 | (c & 0x3f);
+        }
+    }
+    return written;
+}
+
+#define IOS_GUEST_LOG_SERVICE_LINES 60
+
+/* madeira-bcd: [guest-log] service (tools/patch-wine-guest-log-service.py): is the calling process RockstarService.exe, or (round 624,
+ * agent R S27; ZTQN18: the installer left no log) Rockstar's launcher installer, Rockstar-Games-Launcher.exe? */
+static int ios_guest_log_is_service( void )
+{
+    static const char *const want[] = { "rockstarservice.exe", "rockstar-games-launcher.exe" };
+    const PEB *peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
+    const RTL_USER_PROCESS_PARAMETERS *pp = peb ? peb->ProcessParameters : NULL;
+    const WCHAR *w;
+    size_t len, base = 0, k, n;
+
+    if (!pp || !(w = pp->ImagePathName.Buffer)) return 0;
+    len = pp->ImagePathName.Length / sizeof(WCHAR);
+    for (k = 0; k < len; k++) if (w[k] == '\\' || w[k] == '/') base = k + 1;
+    for (n = 0; n < sizeof(want) / sizeof(want[0]); n++)
+    {
+        size_t wl = strlen( want[n] );
+        if (len - base != wl) continue;
+        for (k = 0; k < wl; k++)
+        {
+            WCHAR c = w[base + k];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != (WCHAR)want[n][k]) break;
+        }
+        if (k == wl) return 1;
+    }
+    return 0;
+}
+
+/* madeira-bcd: [guest-log] renpy (tools/patch-wine-guest-log-renpy.py): the files a Ren'Py game writes its Python errors to. */
+static int ios_guest_log_renpy_file( const char *name )
+{
+    static const char *const names[] = { "traceback.txt", "stderr.txt", "errors.txt", "log.txt" };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcasecmp( name, names[i] )) return 1;
+    return 0;
+}
+
+static void ios_guest_log_mirror( int fd, const void *buffer, unsigned int length )
+{
+    static int mode = -1;                 /* 0 off, 1 keyword lines, 2 every line */
+    static unsigned int limit, emitted, announced, svc_emitted;
+    static unsigned long long recent_hash[16], file_hashes[8];   /* madeira-bcd: [guest-log] ring of 16 (round 660, M032): the last 16 lines */
+    static unsigned int recent_at, fatal_left;
+    static int fatal_fd = -1;   /* a JVM fatal-error report: its next lines are kept whatever their words */
+    const unsigned char *text = buffer;
+    unsigned int i, n, start, serial;
+    int saved_errno = errno, have_path = 0, m = __atomic_load_n( &mode, __ATOMIC_RELAXED );
+    char path[PATH_MAX];
+    char decoded[4096], clean[4096 + 16];   /* madeira-bcd: [guest-log] secrets redacted */
+    int svc = 0;   /* madeira-bcd: [guest-log] service */
+
+    if (m < 0)
+    {
+        const char *e = getenv( "MADEIRA_GUEST_LOG" ), *old = getenv( "MADEIRA_GUEST_LOG_ERRORS" );
+        const char *l = getenv( "MADEIRA_GUEST_LOG_LIMIT" );
+        unsigned int lim;
+
+        if ((e && !strcmp( e, "0" )) || (old && !strcmp( old, "0" ))) m = 0;
+        else if (e && !strcasecmp( e, "all" )) m = 2;
+        else m = 1;
+        lim = l ? (unsigned int)strtoul( l, NULL, 10 ) : 0;
+        if (!lim || lim > 4000) lim = m == 2 ? 400 : 64;
+        __atomic_store_n( &limit, lim, __ATOMIC_RELAXED );
+        __atomic_store_n( &mode, m, __ATOMIC_RELAXED );
+        if (!__atomic_exchange_n( &announced, 1, __ATOMIC_RELAXED ))
+            dprintf( 2, "[guest-log] madeira-bcd text-log mirror: %s, %u lines (MADEIRA_GUEST_LOG=all|0, "
+                     "MADEIRA_GUEST_LOG_LIMIT=N)\n", m == 0 ? "off" : m == 2 ? "every line" : "error/GPU/display lines",
+                     lim );
+    }
+    if (!m || length < 5) goto out;
+    svc = ios_guest_log_is_service();
+    if (svc ? __atomic_load_n( &svc_emitted, __ATOMIC_RELAXED ) >= IOS_GUEST_LOG_SERVICE_LINES
+            : __atomic_load_n( &emitted, __ATOMIC_RELAXED ) >= __atomic_load_n( &limit, __ATOMIC_RELAXED )) goto out;
+
+    n = length < 4096 ? length : 4096;
+    {
+        int wide = n >= 2 && ((text[0] == 0xff && text[1] == 0xfe) ||
+                              (text[0] == 0xfe && text[1] == 0xff));
+        for (i = 0; !wide && i < n; i++) if (!text[i]) wide = 1;
+        if (wide)
+        {
+            int count = ios_guest_log_utf16( text, n, length > n, decoded, sizeof(decoded) );
+            if (count < 0) goto out;
+            n = count;
+            text = (const unsigned char *)decoded;
+        }
+    }
+    for (i = 0; i < n; i++)
+        if (text[i] < 32 && text[i] != '\n' && text[i] != '\r' && text[i] != '\t') goto out;   /* binary */
+
+    for (start = 0; start < n; start = i + 1)
+    {
+        unsigned long long hash = 14695981039346656037ULL;
+        unsigned int len, shown, j;
+
+        for (i = start; i < n && text[i] != '\n'; i++) ;
+        len = i - start;
+        while (len && (text[start + len - 1] == '\r' || text[start + len - 1] == ' ')) len--;
+        if (len < 3) continue;
+        if (len >= 32 && !memcmp( text + start, "# A fatal error has been detected", 32 ))
+        {   /* madeira-bcd (round 660, M032): Java's hs_err header; the exception, pc, frame and registers follow on lines without the words */
+            __atomic_store_n( &fatal_fd, fd, __ATOMIC_RELAXED );
+            __atomic_store_n( &fatal_left, 80, __ATOMIC_RELAXED );
+        }
+        if (m == 1 && ios_guest_log_trace( (const char *)text + start, len )) goto keep_line;   /* madeira-bcd: [guest-log] trace */
+        if (m == 1 && !svc && !(fd == __atomic_load_n( &fatal_fd, __ATOMIC_RELAXED ) && __atomic_load_n( &fatal_left, __ATOMIC_RELAXED )) &&
+            !ios_guest_log_keep( (const char *)text + start, len )) continue;
+keep_line:
+        if (!have_path)
+        {
+            const char *name, *ext;
+            if (!ios_guest_log_fd_path( fd, path, sizeof(path) )) goto out;
+            name = strrchr( path, '/' );
+            name = name ? name + 1 : path;
+            ext = strrchr( name, '.' );
+            /* only *.log, output_log.txt and console.txt (Project Zomboid's Java log; round 660, M032); never arbitrary text files */
+            if (!svc && (!ext || strcasecmp( ext, ".log" )) && strcasecmp( name, "output_log.txt" ) && strcasecmp( name, "console.txt" ) &&
+                !ios_guest_log_renpy_file( name )) goto out;
+            have_path = 1;
+            {
+                unsigned long long ph = 14695981039346656037ULL;
+                const char *p;
+                for (p = path; *p; p++) ph = (ph ^ (unsigned char)*p) * 1099511628211ULL;
+                for (j = 0; j < 8; j++)
+                {
+                    unsigned long long cur = __atomic_load_n( &file_hashes[j], __ATOMIC_RELAXED );
+                    if (cur == ph) break;
+                    if (!cur && __atomic_compare_exchange_n( &file_hashes[j], &cur, ph, 0,
+                                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+                    {
+                        dprintf( 2, "[guest-log] file %s\n", path );
+                        break;
+                    }
+                    if (cur == ph) break;
+                }
+            }
+        }
+        for (j = 0; j < len; j++) hash = (hash ^ text[start + j]) * 1099511628211ULL;
+        {   /* madeira-bcd (round 660, M032): a line seen among the last 16 is not printed again (an alternating exception/stack-line
+             * pair, which the one-line memory printed for ever: Cult of the Lamb NN2D05) */
+            int seen = 0;
+            for (j = 0; j < 16 && !seen; j++) seen = __atomic_load_n( &recent_hash[j], __ATOMIC_RELAXED ) == hash;
+            if (seen) continue;
+            __atomic_store_n( &recent_hash[__atomic_fetch_add( &recent_at, 1, __ATOMIC_RELAXED ) & 15], hash, __ATOMIC_RELAXED );
+        }
+        if (fd == __atomic_load_n( &fatal_fd, __ATOMIC_RELAXED ) && __atomic_load_n( &fatal_left, __ATOMIC_RELAXED ))
+            __atomic_fetch_sub( &fatal_left, 1, __ATOMIC_RELAXED );
+        serial = __atomic_fetch_add( svc ? &svc_emitted : &emitted, 1, __ATOMIC_RELAXED );
+        if (serial >= (svc ? IOS_GUEST_LOG_SERVICE_LINES : __atomic_load_n( &limit, __ATOMIC_RELAXED ))) break;
+        len = ios_guest_log_secrets( (const char *)text + start, len, clean, sizeof(clean) );   /* madeira-bcd: [guest-log] secrets redacted */
+        shown = len > 300 ? 300 : len;
+        /* Keep a truncated UTF-8 line valid, including decoded UTF-16. */
+        if (shown < len)
+            while (shown && (clean[shown] & 0xc0) == 0x80) shown--;
+        {   /* madeira-bcd: [guest-log] account names redacted */
+            size_t cut = shown;   /* ios_guest_log_redact() takes a size_t *; shown is an unsigned int */
+            int redacted = ios_guest_log_redact( clean, &cut );
+            shown = cut;
+            dprintf( 2, "[guest-log] %s#%u tid=%04x %.*s%s\n", svc ? "svc " : "", serial + 1,
+                     (unsigned int)GetCurrentThreadId(), (int)shown, clean,
+                     redacted ? " <account name removed>" : shown < len ? " [truncated]" : "" );
+        }
+    }
+out:
+    errno = saved_errno;
+}
+/* guest-log-test:end */
+#endif
+
 /******************************************************************************
  *              NtWriteFile   (NTDLL.@)
  */
@@ -6170,6 +8336,9 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
 
     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p)\n",
            handle, event, apc, apc_user, io, buffer, length, offset, key );
+#ifdef WINE_IOS
+    madeira_pipe_trace( handle, buffer, length );
+#endif
 
     if (!io) return STATUS_ACCESS_VIOLATION;
 
@@ -6293,7 +8462,7 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
         {
             struct async_fileio_write *fileio;
 
-            fileio = (struct async_fileio_write *)alloc_fileio( sizeof(*fileio), async_write_proc );
+            fileio = (struct async_fileio_write *)alloc_fileio( sizeof(*fileio), async_write_proc, handle );
             if (!fileio)
             {
                 status = STATUS_NO_MEMORY;
@@ -6352,6 +8521,11 @@ done:
     send_completion = cvalue != 0;
 
 err:
+#ifdef WINE_IOS
+    /* madeira-bcd: [guest-log] mirror: tools/patch-wine-guest-log.py */
+    if (status == STATUS_SUCCESS && type == FD_TYPE_FILE && total)
+        ios_guest_log_mirror( unix_handle, buffer, total );
+#endif
     if (needs_close) close( unix_handle );
 
     if (type == FD_TYPE_SERIAL && (status == STATUS_SUCCESS || status == STATUS_PENDING))
@@ -6462,7 +8636,7 @@ static NTSTATUS server_set_file_info( HANDLE handle, IO_STATUS_BLOCK *io,
     HANDLE wait_handle;
     NTSTATUS ret;
 
-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
         return STATUS_NO_MEMORY;
     async->buffer  = NULL;
     async->size    = 0;
@@ -6711,7 +8885,7 @@ NTSTATUS WINAPI NtFlushBuffersFileEx( HANDLE handle, ULONG flags, void *params, 
     {
         struct async_irp *async;
 
-        if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+        if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
             return STATUS_NO_MEMORY;
         async->buffer  = NULL;
         async->size    = 0;
@@ -7006,7 +9180,7 @@ NTSTATUS WINAPI NtNotifyChangeDirectoryFile( HANDLE handle, HANDLE event, PIO_AP
     if (filter == 0 || (filter & ~FILE_NOTIFY_ALL)) return STATUS_INVALID_PARAMETER;
 
     fileio = (struct async_fileio_read_changes *)alloc_fileio(
-        offsetof(struct async_fileio_read_changes, data[size]), read_changes_apc );
+        offsetof(struct async_fileio_read_changes, data[size]), read_changes_apc, handle );
     if (!fileio) return STATUS_NO_MEMORY;
 
     fileio->handle      = handle;
@@ -7251,7 +9425,7 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
         struct async_irp *async;
         HANDLE wait_handle;
 
-        if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+        if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion, handle )))
             return STATUS_NO_MEMORY;
         async->buffer  = buffer;
         async->size    = length;
@@ -7422,21 +9596,21 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
 
         if (get_mountmgr_fs_info( handle, fd, drive, sizeof(data) ))
         {
-            /* fall back to an empty reply rather than failing */
-            info->VolumeCreationTime.QuadPart = 0;
-            info->VolumeSerialNumber = 0;
-            info->VolumeLabelLength = 0;
-            info->SupportsObjects = FALSE;
-        }
-        else
-        {
-            const WCHAR *label = (WCHAR *)((char *)drive + drive->label_offset);
-            info->VolumeCreationTime.QuadPart = 0; /* FIXME */
-            info->VolumeSerialNumber = drive->serial;
-            info->VolumeLabelLength = min( wcslen( label ) * sizeof(WCHAR),
-                                           length - offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) );
-            info->SupportsObjects = (drive->fs_type == MOUNTMGR_FS_TYPE_NTFS);
-            memcpy( info->VolumeLabel, label, info->VolumeLabelLength );
+#ifdef WINE_IOS
+            /* WoW64 callers only (see ios_wow_volume_serial): a prefix-stored
+             * serial and an empty label instead of STATUS_NOT_IMPLEMENTED. */
+            if (NtCurrentTeb()->WowTebOffset && (info->VolumeSerialNumber = ios_wow_volume_serial( drive->letter )))
+            {
+                info->VolumeCreationTime.QuadPart = 0;
+                info->VolumeLabelLength = 0;
+                info->SupportsObjects = TRUE;
+                io->Information = offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel );
+                status = STATUS_SUCCESS;
+                break;
+            }
+#endif
+            status = STATUS_NOT_IMPLEMENTED;
+            break;
         }
         io->Information = offsetof( FILE_FS_VOLUME_INFORMATION, VolumeLabel ) + info->VolumeLabelLength;
         status = STATUS_SUCCESS;

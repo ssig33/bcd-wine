@@ -77,6 +77,26 @@ static DWORD (WINAPI *pCtrlRoutine)(void *);
 SYSTEM_DLL_INIT_BLOCK LdrSystemDllInitBlock = { 0xf0 };
 
 void *__wine_syscall_dispatcher = NULL;
+
+/* iOS-Madeira: byte offset from (TPIDRRO_EL0 & ~7) to the raw Apple TSD slot
+ * backing ios_teb_tls_key, discovered at process init by the unix loader and
+ * published here so ARM64EC modules (FEX) can import one authoritative value
+ * instead of hardcoding a slot they do not own. Zero means "not yet
+ * discovered" and must never be used as an offset. */
+unsigned int ios_teb_tsd_offset = 0;
+
+/* iOS-Madeira ml797: the FEX arena, published by ntdll-unix and handed to the
+ * emulator from arm64ec_process_init_dispatchers().
+ *
+ * It cannot travel as an environment variable. The consumer is rpmalloc's band
+ * selector, which runs before the ARM64EC TEB exists and before ucrtbase's
+ * DllMain -- so getenv() recurses in _lock(17) and GetEnvironmentVariableA
+ * faults reading the TEB. Both were shipped and both killed every launch. A
+ * plain data export is the only channel that costs no call at all.
+ *
+ * Zero means "no arena published"; the emulator then selects its own band. */
+ULONG_PTR ios_fex_arena_base = 0;
+ULONG_PTR ios_fex_arena_end = 0;   /* exclusive */
 unixlib_handle_t __wine_unixlib_handle = 0;
 
 /* windows directory */
@@ -518,7 +538,39 @@ static ULONG_PTR allocate_stub( const char *dll, const char *name )
 
 #else  /* __i386__ */
 static inline ULONG_PTR allocate_stub( const char *dll, const char *name ) { return 0xdeadbeef; }
+
+
 #endif  /* __i386__ */
+
+/*************************************************************************
+ *  iOS-Madeira ml701 [iat-life] — stage 1 of the IAT slot-lifecycle probe.
+ *
+ * An IAT slot must NEVER end up NULL.  An unresolved import becomes
+ * allocate_stub()'s 0xdeadbeef, and every arm64ec_redirect_ptr path is
+ * NULL-safe (it only returns NULL for NULL input), so a zero slot after
+ * binding is a real defect rather than a normal "not implemented".
+ *
+ * Found via LibreMines/Qt5: Qt5Gui.dll's VCRUNTIME140!longjmp slot held 0 at
+ * runtime and the guest branched to address 0.  This reports the offender by
+ * importer + dll + symbol + slot RVA — never the ASLR address — so it is
+ * comparable across runs, and prints the pre-redirect value so a redirect
+ * that zeroes a good pointer is distinguishable from an export that resolved
+ * to zero in the first place.  Capped; costs one compare per import.
+ */
+static void iat_life_bind_check( const char *dll, const char *sym, int ordinal,
+                                 const WINE_MODREF *wm, const void *module,
+                                 const void *slot, ULONG_PTR pre, ULONG_PTR post )
+{
+    static int reported;
+
+    if (post) return;                      /* the overwhelmingly common case */
+    if (reported >= 48) return;
+    reported++;
+    ERR( "[iat-life] ml701 BIND-ZERO importer=%s imp=%s.%s ord=%d slotRVA=0x%lx pre=%p post=NULL\n",
+         wm ? debugstr_w(wm->ldr.BaseDllName.Buffer) : "?", dll,
+         sym ? sym : "(by-ordinal)", ordinal,
+         (unsigned long)((const char *)slot - (const char *)module), (void *)pre );
+}
 
 /* call ldr notifications */
 static void call_ldr_notifications( ULONG reason, LDR_DATA_TABLE_ENTRY *module )
@@ -1128,6 +1180,15 @@ void * WINAPI RtlFindExportedRoutineByName( HMODULE module, const char *name )
     if (((const char *)proc >= (const char *)exports) &&
         ((const char *)proc < (const char *)exports + exp_size))
         return NULL;
+#ifdef __arm64ec__
+    /* On ARM64EC, exports often point to .hexpthk x86_64 thunks. Redirect
+     * to the ARM64-native target so direct callers (FEX, LdrGetProcedureAddress
+     * paths, etc.) don't execute x86_64 bytes as ARM64. */
+    {
+        const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
+        if (metadata) proc = arm64ec_redirect_ptr( module, proc, metadata );
+    }
+#endif
     return proc;
 }
 
@@ -1138,6 +1199,318 @@ void * WINAPI RtlFindExportedRoutineByName( HMODULE module, const char *name )
  * Import the dll specified by the given import descriptor.
  * The loader_section must be locked while calling this function.
  */
+#ifdef __arm64ec__
+/* ml601: THE ec-recheck PROBE IS DELETED. It was an ml233/ml234 investigation
+ * aid with no functional role in IAT synchronisation — and it was killing runs.
+ *
+ * It cached up to 8 raw IAT slot pointers in file-static arrays and re-read them
+ * on every later bind and every LdrLoadDll attach, FOREVER. Nothing ever removed
+ * a slot when its importing module unloaded, so a single unload turned every
+ * later call into a wild read. That is exactly how the run at db 7244 died:
+ *
+ *   t+94.487s  Steam spawns hardwareupdater.exe --check-for-updates
+ *              (a PyInstaller app: unpacks _MEI6362, loads python314.dll)
+ *   line 27599 combase.dll maps at 0x71d4f90000-0x71d5040000
+ *   line 27617 [ec-bind] records slot=0x71d4fe0160, importer=combase
+ *   line 28196 [iOS-xrem] combase UNMAPPED
+ *   line 28643 SEGV reading 0x71d4fe0160 -- "NO wine view ... FEX/foreign mmap"
+ *
+ * Note the print cap could not have saved it: `*(void **)ec_recheck_slot[i]` was
+ * dereferenced BEFORE `if (ec_recheck_prints++ >= 24) return;`, so the reads
+ * continued silently long after the logging stopped. Capping or moving the cap
+ * would only have made the crash quieter, not rarer.
+ *
+ * If this ever needs revisiting, do NOT cache raw slot pointers across module
+ * lifetimes — resolve the module by base address at read time and skip it if it
+ * is no longer mapped.
+ */
+
+/* iOS-Madeira ml318: EAGER delay-import resolution for ARM64EC modules.
+ *
+ * ml318 proved the lazy path is unfixable for the FIRST call: the pool-side aux
+ * slot is now dual-written on resolution (POOL-SYNCED, 6/6), but resolution runs
+ * lazily INSIDE the first call, whose frame was already mangled by the unresolved
+ * x64 lazy-thunk round trip (native caller frame through emulation loses the
+ * x4/x5 varargs descriptor). Steam does NOT retry the failed OpenSCManagerW --
+ * one corrupt SCM RPC and it exits with code 1.
+ *
+ * So resolve eagerly at attach time, BEFORE any call: walk every EC module's
+ * delay-import descriptors and resolve entries whose target DLL is ALREADY
+ * LOADED (never triggering new loads, so lazy semantics for genuinely optional
+ * DLLs are preserved). Unresolved entries are recognisable because the lazy
+ * thunk points INSIDE the importer's own image. Failures are absorbed by a
+ * hook that returns NULL (the no-hook failure path calls a NULL syshook).
+ * Idempotent: resolved slots point outside the image and are skipped. */
+static void * WINAPI ios_delay_fail_hook( ULONG reason, DELAYLOAD_INFO *info )
+{
+    return NULL;
+}
+
+void* WINAPI LdrResolveDelayLoadedAPI( void* base, const IMAGE_DELAYLOAD_DESCRIPTOR* desc,
+                                       PDELAYLOAD_FAILURE_DLL_CALLBACK dllhook,
+                                       PDELAYLOAD_FAILURE_SYSTEM_ROUTINE syshook,
+                                       IMAGE_THUNK_DATA* addr, ULONG flags );
+
+void ios_eager_delay_resolve( const char *when );
+
+void ios_eager_delay_resolve( const char *when )
+{
+    /* ml319 HARD GATES -- the ungated version killed steam.exe at 284 unix calls
+     * (STATUS_STACK_OVERFLOW after a jump-to-0x2xxx storm with
+     * __os_arm64x_check_call still NULL):
+     * 1. Never run during process bootstrap: the EC dispatchers are not installed
+     *    yet, so resolution machinery (redirect_ptr / IsEcCode) produces garbage
+     *    that gets WRITTEN into IATs. Gate on imports_fixup_done AND on the
+     *    dispatcher global actually being set in this pseudo-process's ntdll.
+     * 2. Reentrancy: LdrResolveDelayLoadedAPI calls LdrLoadDll (refcount bump on
+     *    the already-loaded target), whose completion re-enters this hook and
+     *    finds the same still-unresolved slot -> unbounded recursion. All of this
+     *    runs under the loader critical section, so a static flag suffices. */
+    extern void *__os_arm64x_dispatch_call_no_redirect;
+    static int in_progress;
+    LIST_ENTRY *list = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
+    LIST_ENTRY *entry;
+    static int log_n;
+
+    if (in_progress) return;
+    if (!imports_fixup_done) return;
+    if (!__os_arm64x_dispatch_call_no_redirect) return;
+    in_progress = 1;
+
+    for (entry = list->Flink; entry != list; entry = entry->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        HMODULE base = mod->DllBase;
+        const IMAGE_DELAYLOAD_DESCRIPTOR *desc;
+        ULONG dir_size;
+        SIZE_T image_size;
+
+        if (!arm64ec_get_module_metadata( base )) continue;
+        desc = RtlImageDirectoryEntryToData( base, TRUE, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &dir_size );
+        if (!desc) continue;
+        image_size = RtlImageNtHeader( base )->OptionalHeader.SizeOfImage;
+
+        for (; desc->DllNameRVA; desc++)
+        {
+            const char *dllname = get_rva( base, desc->DllNameRVA );
+            IMAGE_THUNK_DATA *pIAT = get_rva( base, desc->ImportAddressTableRVA );
+            const IMAGE_THUNK_DATA *pINT = get_rva( base, desc->ImportNameTableRVA );
+            HMODULE *phmod = get_rva( base, desc->ModuleHandleRVA );
+            unsigned int i, resolved = 0, failed = 0;
+
+            if (!*phmod)
+            {
+                UNICODE_STRING us;
+                HMODULE hmod = NULL;
+
+                if (!RtlCreateUnicodeStringFromAsciiz( &us, dllname )) continue;
+                if (LdrGetDllHandle( NULL, 0, &us, &hmod ) || !hmod)
+                {
+                    RtlFreeUnicodeString( &us );
+                    continue;    /* target not loaded: keep lazy semantics */
+                }
+                RtlFreeUnicodeString( &us );
+            }
+            for (i = 0; pINT[i].u1.Ordinal; i++)
+            {
+                ULONG_PTR v = pIAT[i].u1.Function;
+
+                if (v < (ULONG_PTR)base || v >= (ULONG_PTR)base + image_size) continue;  /* resolved */
+                if (LdrResolveDelayLoadedAPI( (void *)base, desc, ios_delay_fail_hook, NULL, &pIAT[i], 0 ))
+                    resolved++;
+                else
+                    failed++;
+            }
+            if ((resolved || failed) && log_n < 24)
+            {
+                log_n++;
+                ERR( "[ec-eager-delay:%s] %s -> %s: resolved=%u failed=%u\n",
+                     when, debugstr_w( mod->BaseDllName.Buffer ), dllname, resolved, failed );
+            }
+        }
+    }
+    in_progress = 0;
+}
+#endif
+
+#ifdef __arm64ec__
+/* Candidate: preserve the x64-facing side of public import forwarders.
+ * An EC image is mixed-ISA; its primary IAT is not necessarily native-only.
+ * The linker-provided auxiliary import checker remains available to EC callers.
+ * Keep this separate from any broad auxiliary-IAT or call-checker redesign.
+ */
+#include "arm64ec_x64_export_iat.c"
+
+static BOOL arm64ec_iat_is_exported_x64( HMODULE module, const IMAGE_THUNK_DATA *slot )
+{
+    const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
+    const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
+    const IMAGE_EXPORT_DIRECTORY *exports;
+    ULONG export_size;
+    ULONG_PTR slot_rva = (ULONG_PTR)slot - (ULONG_PTR)module;
+
+    BOOL selected;
+
+    if (!metadata || !nt || slot_rva > nt->OptionalHeader.SizeOfImage) return FALSE;
+    exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &export_size );
+    if (!exports) return FALSE;
+    selected = arm64ec_iat_slot_is_x64_export( module, nt->OptionalHeader.SizeOfImage, slot_rva,
+                                               (const char *)exports - (const char *)module, export_size,
+                                               metadata->CodeMap, metadata->CodeMapCount );
+    /* ml943: this IS the canary Astra asked for, folded into the real run so one
+     * launch answers both questions. A selected slot must end up holding the
+     * x64-visible FFS of the imported export, NOT its native ARM64 body -- the
+     * body is what a hook resolver was reaching through the FF25 stub and
+     * overwriting with x64 instructions. Print the slot and the value we are
+     * preserving; cross-check the value against the [jit-pool] image lines to
+     * confirm it lands in .hexpthk and not in .text. Capped: import binding is
+     * hot and there are ~1565 selected slots across the shipped DLL set. */
+    if (selected)
+    {
+        static int x64_iat_log;
+        if (x64_iat_log < 40)
+        {
+            x64_iat_log++;
+            ERR( "ml943 [x64-iat] %p slot rva %#x: KEEPING x64 target %p (public FF25 export stub, no native redirect)\n",
+                 module, (unsigned int)slot_rva, (void *)slot->u1.Function );
+        }
+    }
+    return selected;
+}
+#endif
+
+/* madeira-bcd: [import-stub] and [delay-fail] detail (tools/patch-wine-loader-import-diag.py, round 660 M024 and M093; log only).
+ * What the exporting module looks like when an import found no export. NAME is the imported name, or NULL for an import by ordinal. */
+static void ios_import_probe( const char *tag, const char *what, WINE_MODREF *importer, WINE_MODREF *exporter,
+                              const char *name, ULONG ordinal )
+{
+    HMODULE mod = exporter->ldr.DllBase;
+    const IMAGE_EXPORT_DIRECTORY *exports = NULL;
+    const IMAGE_NT_HEADERS *nt;
+    DWORD exp_size = 0, i, rva = 0;
+    const DWORD *names, *functions;
+    const WORD *ordinals;
+    const char *lo = NULL, *hi = NULL;
+    int bsearch_ord = -1, walk_ord = -1;
+
+    __TRY
+    {
+        nt = RtlImageNtHeader( mod );
+        exports = RtlImageDirectoryEntryToData( mod, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size );
+        if (exports && exp_size >= sizeof(*exports))
+        {
+            names = get_rva( mod, exports->AddressOfNames );
+            ordinals = get_rva( mod, exports->AddressOfNameOrdinals );
+            functions = get_rva( mod, exports->AddressOfFunctions );
+            if (name)
+            {
+                bsearch_ord = find_name_in_exports( mod, exports, name );
+                for (i = 0; i < exports->NumberOfNames; i++)
+                {
+                    const char *n = get_rva( mod, names[i] );
+                    int c = strcmp( n, name );
+                    if (!c) walk_ord = ordinals[i];
+                    else if (c < 0) { if (!lo || strcmp( n, lo ) > 0) lo = n; }
+                    else if (!hi || strcmp( n, hi ) < 0) hi = n;
+                }
+                if (walk_ord >= 0 && (DWORD)walk_ord < exports->NumberOfFunctions) rva = functions[walk_ord];
+            }
+            else if (ordinal >= exports->Base && ordinal - exports->Base < exports->NumberOfFunctions)
+                rva = functions[ordinal - exports->Base];
+        }
+        ERR( "%s %s (file %s): importer base=%p exporter base=%p size=%#x machine=%#x export-dir=%u names=%u funcs=%u base-ordinal=%u"
+             " | bsearch=%d walk=%d rva=%#x | nearest: %s .. %s\n",
+             tag, what, debugstr_w( exporter->ldr.FullDllName.Buffer ), importer ? importer->ldr.DllBase : NULL, mod,
+             (unsigned int)exporter->ldr.SizeOfImage, nt ? nt->FileHeader.Machine : 0, (unsigned int)exp_size,
+             exports && exp_size >= sizeof(*exports) ? (unsigned int)exports->NumberOfNames : 0,
+             exports && exp_size >= sizeof(*exports) ? (unsigned int)exports->NumberOfFunctions : 0,
+             exports && exp_size >= sizeof(*exports) ? (unsigned int)exports->Base : 0,
+             bsearch_ord, walk_ord, (unsigned int)rva, debugstr_a( lo ), debugstr_a( hi ));
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        ERR( "%s %s (file %s): the export directory of %p could not be read\n", tag, what,
+             debugstr_w( exporter->ldr.FullDllName.Buffer ), mod );
+    }
+    __ENDTRY
+}
+
+/* one "[import-stub]" line per (importer, exporter) pair, 8 pairs a process; called with the loader lock held, from import_dll */
+static void ios_import_stub_diag( WINE_MODREF *importer, WINE_MODREF *exporter, const char *dll, const char *name, ULONG ordinal )
+{
+    static const void *seen[8][2];
+    static unsigned int nseen;
+    const char *what;
+    unsigned int i;
+
+    for (i = 0; i < nseen; i++) if (seen[i][0] == importer && seen[i][1] == exporter) return;
+    if (nseen >= ARRAY_SIZE(seen)) return;
+    seen[nseen][0] = importer;
+    seen[nseen][1] = exporter;
+    nseen++;
+    if (name) what = wine_dbg_sprintf( "%s imports %s.%s", debugstr_w( importer->ldr.BaseDllName.Buffer ), dll, name );
+    else what = wine_dbg_sprintf( "%s imports %s.#%u", debugstr_w( importer->ldr.BaseDllName.Buffer ), dll, (unsigned int)ordinal );
+    ios_import_probe( "[import-stub]", what, importer, exporter, name, ordinal );
+}
+
+/* the module that called a stub (dispatch_exception's EXCEPTION_WINE_STUB): the first 8 calls of a process; the loader lock only when it is free */
+void ios_import_stub_caller( void *pc, const char *dll )
+{
+    static LONG said;
+    LDR_DATA_TABLE_ENTRY *mod;
+
+    if (InterlockedIncrement( &said ) > 8) return;
+    if (!RtlTryEnterCriticalSection( &loader_section ))
+    {
+        ERR( "[import-stub] call from %p to a stub for %s (the loader lock is busy: module not looked up)\n", pc, debugstr_a( dll ) );
+        return;
+    }
+    if (!LdrFindEntryForAddress( pc, &mod ))
+        ERR( "[import-stub] call from %p is in %s (base %p, +%#x) to a stub for %s\n", pc, debugstr_w( mod->FullDllName.Buffer ),
+             mod->DllBase, (unsigned int)((char *)pc - (char *)mod->DllBase), debugstr_a( dll ) );
+    else
+        ERR( "[import-stub] call from %p is in no module, to a stub for %s\n", pc, debugstr_a( dll ) );
+    RtlLeaveCriticalSection( &loader_section );
+}
+
+/* madeira-bcd: [import-miss] and [import-appdir] (tools/patch-wine-loader-import-appdir.py, round 669 agent B S7; Doki Doki Literature Club
+ * N8E7GN). An import load_dll did not find: what was searched (log only, 8 lines a process) and, with MADEIRA_IMPORT_APPDIR=1, one more search
+ * with the program's own folder first. */
+static NTSTATUS ios_import_miss( WINE_MODREF *wm, const WCHAR *libname, const char *name, LPCWSTR load_path, WINE_MODREF **pwm, BOOL system )
+{
+    static LONG said;
+    static int on = -1;
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    const WCHAR *rest = load_path ? load_path : L"";
+    unsigned int dir_len = 0, i;
+    NTSTATUS status = STATUS_DLL_NOT_FOUND;
+    WCHAR *alt;
+
+    if (on < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_IMPORT_APPDIR" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1');
+    }
+    for (i = 0; i < image->Length / sizeof(WCHAR); i++) if (image->Buffer[i] == '\\') dir_len = i;   /* up to the last backslash */
+    if (InterlockedIncrement( &said ) <= 8)
+        ERR( "[import-miss] %s needed by %s: load path %s; application dir %s; MADEIRA_IMPORT_APPDIR=%d\n", debugstr_a( name ),
+             debugstr_w( wm->ldr.FullDllName.Buffer ), debugstr_w( rest ), debugstr_wn( image->Buffer, dir_len ), on );
+    if (!on || !dir_len) return status;
+    if (!(alt = RtlAllocateHeap( GetProcessHeap(), 0, (dir_len + 1 + wcslen( rest ) + 1) * sizeof(WCHAR) ))) return status;
+    memcpy( alt, image->Buffer, dir_len * sizeof(WCHAR) );
+    alt[dir_len] = ';';
+    wcscpy( alt + dir_len + 1, rest );
+    status = load_dll( alt, libname, 0, pwm, system );
+    if (!status)
+        ERR( "[import-appdir] %s (needed by %s) found through the application directory %s\n", debugstr_a( name ),
+             debugstr_w( wm->ldr.FullDllName.Buffer ), debugstr_wn( image->Buffer, dir_len ) );
+    RtlFreeHeap( GetProcessHeap(), 0, alt );
+    return status;
+}
+
 static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, LPCWSTR load_path, WINE_MODREF **pwm )
 {
     HMODULE module = wm->ldr.DllBase;
@@ -1169,6 +1542,8 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
 
     status = build_import_name( wm, buffer, name, len );
     if (!status) status = load_dll( load_path, buffer, 0, &wmImp, system );
+    if (status == STATUS_DLL_NOT_FOUND)   /* madeira-bcd: [import-miss] (tools/patch-wine-loader-import-appdir.py) */
+        status = ios_import_miss( wm, buffer, name, load_path, &wmImp, system );
 
     if (status)
     {
@@ -1201,12 +1576,14 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
                 int ordinal = IMAGE_ORDINAL(import_list->u1.Ordinal);
                 WARN("No implementation for %s.%d", name, ordinal );
                 thunk_list->u1.Function = allocate_stub( name, IntToPtr(ordinal) );
+                ios_import_stub_diag( wm, wmImp, name, NULL, ordinal );   /* madeira-bcd: [import-stub] */
             }
             else
             {
                 IMAGE_IMPORT_BY_NAME *pe_name = get_rva( module, (DWORD)import_list->u1.AddressOfData );
                 WARN("No implementation for %s.%s", name, pe_name->Name );
                 thunk_list->u1.Function = allocate_stub( name, (const char*)pe_name->Name );
+                ios_import_stub_diag( wm, wmImp, name, (const char *)pe_name->Name, 0 );   /* madeira-bcd: [import-stub] */
             }
             WARN(" imported from %s, allocating stub %p\n",
                  debugstr_w(wm->ldr.FullDllName.Buffer),
@@ -1217,35 +1594,153 @@ static BOOL import_dll( WINE_MODREF *wm, const IMAGE_IMPORT_DESCRIPTOR *descr, L
         goto done;
     }
 
+#ifdef __arm64ec__
+    /* For ARM64EC: imports normally resolve to the .hexpthk x86_64 thunks
+     * exported in the EXPORT directory. ARM64-host callers want the
+     * ARM64-native target instead. Apply RedirectionMetadata up front so
+     * IAT entries point directly to ARM64 code, avoiding the runtime
+     * arm64x_check_call fast-forward dance.
+     *
+     * IMPORTANT: only redirect when the IMPORTING module is also ARM64EC.
+     * A pure x86_64 importer (e.g. cube-x64.exe under FEX) MUST get the
+     * .hexpthk x86_64 thunk address — not the ARM64 native target — or its
+     * `call qword ptr [iat]` lands on ARM64 instructions interpreted as x86,
+     * corrupts the guest state, and crashes via dispatch_icall with
+     * x11=garbage. */
+    const IMAGE_ARM64EC_METADATA *imp_metadata = NULL;
+    if (arm64ec_get_module_metadata( module ))  /* importer is ARM64EC */
+        imp_metadata = arm64ec_get_module_metadata( context.module );
+#endif
+
     while (import_list->u1.Ordinal)
     {
+        ULONG_PTR iat_life_pre = 0;   /* ml701 [iat-life]: value before EC redirect */
+
         if (IMAGE_SNAP_BY_ORDINAL(import_list->u1.Ordinal))
         {
             int ordinal = IMAGE_ORDINAL(import_list->u1.Ordinal);
 
-            if (find_ordinal_export( &context, ordinal - context.exports->Base,
-                                     (FARPROC *)&thunk_list->u1.Function ))
+            NTSTATUS resolve_status = find_ordinal_export( &context, ordinal - context.exports->Base,
+                                     (FARPROC *)&thunk_list->u1.Function );
+            iat_life_pre = resolve_status ? 0 : thunk_list->u1.Function;
+            if (resolve_status)
             {
                 thunk_list->u1.Function = allocate_stub( name, IntToPtr(ordinal) );
+                ios_import_stub_diag( wm, wmImp, name, NULL, ordinal );   /* madeira-bcd: [import-stub] */
                 WARN("No implementation for %s.%d imported from %s, setting to %p\n",
                      name, ordinal, debugstr_w(wm->ldr.FullDllName.Buffer),
                      (void *)thunk_list->u1.Function );
             }
+#ifdef __arm64ec__
+            else if (imp_metadata && !arm64ec_iat_is_exported_x64( module, thunk_list ))
+                thunk_list->u1.Function = (ULONG_PTR)arm64ec_redirect_ptr( context.module,
+                                                                           (void *)thunk_list->u1.Function,
+                                                                           imp_metadata );
+#endif
             TRACE_(imports)("--- Ordinal %s.%d = %p\n", name, ordinal, (void *)thunk_list->u1.Function );
         }
         else  /* import by name */
         {
             IMAGE_IMPORT_BY_NAME *pe_name = get_rva( module, (DWORD)import_list->u1.AddressOfData );
-            if (find_named_export( &context, (const char*)pe_name->Name, pe_name->Hint,
-                                   (FARPROC *)&thunk_list->u1.Function ))
+            NTSTATUS resolve_status = find_named_export( &context, (const char*)pe_name->Name, pe_name->Hint,
+                                   (FARPROC *)&thunk_list->u1.Function );
+            iat_life_pre = resolve_status ? 0 : thunk_list->u1.Function;
+            if (resolve_status)
             {
                 thunk_list->u1.Function = allocate_stub( name, (const char*)pe_name->Name );
+                ios_import_stub_diag( wm, wmImp, name, (const char *)pe_name->Name, 0 );   /* madeira-bcd: [import-stub] */
                 WARN("No implementation for %s.%s imported from %s, setting to %p\n",
                      name, pe_name->Name, debugstr_w(wm->ldr.FullDllName.Buffer),
                      (void *)thunk_list->u1.Function );
             }
+#ifdef __arm64ec__
+            else if (imp_metadata && !arm64ec_iat_is_exported_x64( module, thunk_list ))
+            {
+                void *pre = (void *)thunk_list->u1.Function;
+
+                thunk_list->u1.Function = (ULONG_PTR)arm64ec_redirect_ptr( context.module,
+                                                                           (void *)thunk_list->u1.Function,
+                                                                           imp_metadata );
+                /* iOS-Madeira ml230: does the EC->EC import bind actually land on native
+                 * code, and is that code MARKED EC?
+                 *
+                 * sechost calls rpcrt4's NdrClientCall2 through $iexit_thunk$cdecl$i8$varargs
+                 * -- the EC->x64 path -- which double-thunks and displaces the caller's
+                 * STACK arguments by one slot (register args survive, which is why only
+                 * variadic calls break, i.e. only RPC). rpcrt4's redirection metadata is
+                 * correct (thunk 0x60800 -> native 0x2c3d8, verified against the shipped
+                 * binary), so either this redirect is not applied, or the redirected target
+                 * is not recognised as EC and the indirect-call check routes it to x64
+                 * anyway. Log both facts for the calls in question; RtlIsEcCode is the same
+                 * predicate that decision uses. */
+                if (!strcmp( (const char *)pe_name->Name, "NdrClientCall2" ) ||
+                    !strcmp( (const char *)pe_name->Name, "NdrClientCall3" ) ||
+                    !strcmp( (const char *)pe_name->Name, "NdrAsyncClientCall" ))
+                {
+                    /* iOS-Madeira ml231: the bind is CORRECT (redirected=1, IsEcCode=1,
+                     * native pool address) yet sechost still reached NdrClientCall2 via
+                     * $iexit_thunk$cdecl$i8$varargs -- the EC->x64 path. Both can only be
+                     * true if the EXECUTING copy reads a different IAT than the loader
+                     * wrote: the loader writes the PE image's .data, but code runs from the
+                     * JIT-pool copy, whose .data is CLONED (same class as the ntdll
+                     * dispatcher bug #33, and why the XLATE hooks need ios_jit_sync_write).
+                     *
+                     * Translate the IAT SLOT itself through the forward pool hook and read
+                     * the value the running code actually sees. Equal => this theory is
+                     * dead and the exit thunk has another cause; different => the pool
+                     * copy is stale and that is the bug. */
+                    /* ml232 FIX: call xlate_ios_jit, NOT the raw pointer. A direct call
+                     * through p_ios_jit_translate_addr goes via arm64x_check_call, which
+                     * sees a unix ARM64 function that is not marked EC and misroutes it
+                     * through x86 emulation -- ARM64 code executed as x86, dead at 182 unix
+                     * calls before any module loads. The naked thunk does `br x16` and
+                     * bypasses that check; its comment says so explicitly. */
+                    extern void *xlate_ios_jit( void *ptr );
+                    void *slot = &thunk_list->u1.Function;
+                    void *pslot = xlate_ios_jit( slot ), *pval = (void *)-1;
+
+                    if (pslot && pslot != slot) pval = *(void **)pslot;
+                    /* ml233: remember the slot so it can be RE-READ after process init.
+                     * The bind-time value is not the interesting one: the pool copy is
+                     * taken at MAP time, long before imports are bound (jit-pool line 257
+                     * vs ec-bind line >1519), so of course it still holds the unbound entry
+                     * here. If that were also true at CALL time nothing would work at all,
+                     * so the question is what the slot holds once init completes. */
+                    /* ml601: slot recording removed — see the ec-recheck note above.
+                     * Caching these pointers across module lifetimes is what made an
+                     * unloaded combase.dll fatal. The [ec-bind] line below is a pure
+                     * point-in-time print and holds nothing past this call. */
+                    ERR( "[ec-bind] %s.%s pre=%p post=%p redirected=%d IsEcCode(post)=%d importer=%p"
+                         " | slot=%p poolslot=%p poolval=%p %s (BIND TIME)\n",
+                         name, pe_name->Name, pre, (void *)thunk_list->u1.Function,
+                         pre != (void *)thunk_list->u1.Function,
+                         (int)RtlIsEcCode( thunk_list->u1.Function ), module,
+                         slot, pslot, pval,
+                         !pslot ? "(no pool copy / hook unset)"
+                                : pval == (void *)thunk_list->u1.Function
+                                      ? "POOL IN SYNC"
+                                      : "POOL STALE  <== executing copy sees the OLD x64 thunk" );
+                }
+            }
+#endif
             TRACE_(imports)("--- %s %s.%d = %p\n",
                             pe_name->Name, name, pe_name->Hint, (void *)thunk_list->u1.Function);
+        }
+        /* ml701 [iat-life] stage 1: covers BOTH branches after every rewrite. */
+        if (!thunk_list->u1.Function)
+        {
+            const char *sym = NULL;
+            int ord = 0;
+
+            if (IMAGE_SNAP_BY_ORDINAL(import_list->u1.Ordinal))
+                ord = IMAGE_ORDINAL(import_list->u1.Ordinal);
+            else
+            {
+                IMAGE_IMPORT_BY_NAME *pn = get_rva( module, (DWORD)import_list->u1.AddressOfData );
+                sym = (const char *)pn->Name;
+            }
+            iat_life_bind_check( name, sym, ord, wm, module, thunk_list,
+                                 iat_life_pre, thunk_list->u1.Function );
         }
         import_list++;
         thunk_list++;
@@ -1403,6 +1898,27 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 
     *(DWORD *)dir->AddressOfIndex = i;
     tls_dirs[i] = *dir;
+    {
+        /* iOS-Madeira ml704 [tls-life]: which TLS slot each module actually got.
+         *
+         * Compiler-emitted magic statics in main EXEs commonly hardcode TLS[0]
+         * on the Windows convention that the EXE owns slot 0.  If xtajit64 (or
+         * anything else) takes slot 0 first, those reads land in the wrong
+         * module's TLS block and the guest concludes its registries are already
+         * initialised, leaving them zero -- which is exactly what a NULL table
+         * pointer in a settings registry looks like.  Print the assignment so
+         * the ordering is a measured fact rather than an assumption. */
+        static int n_slot;
+        if (n_slot < 24)
+        {
+            n_slot++;
+            ERR( "[tls-life] ml704 slot=%lu module=%s base=%p callbacks=%p rawsize=%lu zerofill=%lu\n",
+                 i, debugstr_w(mod->BaseDllName.Buffer), mod->DllBase,
+                 (void *)dir->AddressOfCallBacks,
+                 (ULONG)(dir->EndAddressOfRawData - dir->StartAddressOfRawData),
+                 dir->SizeOfZeroFill );
+        }
+    }
     return TRUE;
 }
 
@@ -1484,7 +2000,12 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
     if (!(wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)) return STATUS_SUCCESS;  /* already done */
     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
 
-    if (alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
+    /* iOS-Madeira: TlsIndex == -1 marks "alloc_tls_slot already done for this
+     * module" (set below). loader_init pre-allocates the main EXE's slot
+     * before load_arm64ec_module() so the EXE claims slot 0 instead of
+     * xtajit64.dll — Thumper-style games have compiler-generated magic-static
+     * guards that read `TLS[0]` hardcoded, assuming the main EXE is slot 0. */
+    if (wm->ldr.TlsIndex != -1 && alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
 
     if (!(imports = RtlImageDirectoryEntryToData( wm->ldr.DllBase, TRUE,
                                                   IMAGE_DIRECTORY_ENTRY_IMPORT, &size )))
@@ -1574,7 +2095,19 @@ static WINE_MODREF *alloc_module( HMODULE hModule, const UNICODE_STRING *nt_name
         if (nt->FileHeader.Characteristics & IMAGE_FILE_DLL)
             wm->ldr.Flags |= LDR_IMAGE_IS_DLL;
         if (nt->OptionalHeader.AddressOfEntryPoint)
+        {
             wm->ldr.EntryPoint = (char *)hModule + nt->OptionalHeader.AddressOfEntryPoint;
+#ifdef __arm64ec__
+            /* For ARM64EC PEs, AddressOfEntryPoint can point into .hexpthk
+             * (x86_64 fast-forward thunks). Redirect to the ARM64-native
+             * target so we don't execute x86_64 bytes as ARM64. */
+            {
+                const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( hModule );
+                if (metadata)
+                    wm->ldr.EntryPoint = arm64ec_redirect_ptr( hModule, wm->ldr.EntryPoint, metadata );
+            }
+#endif
+        }
     }
 
     InsertTailList(&NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList,
@@ -1630,6 +2163,13 @@ static NTSTATUS alloc_thread_tls(void)
         TRACE( "slot %u: %u/%lu bytes at %p\n", i, size, dir->SizeOfZeroFill, pointers[i] );
     }
     NtCurrentTeb()->ThreadLocalStoragePointer = pointers;
+    ERR( "iOS-Madeira alloc_thread_tls: TEB=%p TEB->TLS=%p TLS[0]=%p TLS[1]=%p TLS[2]=%p TLS[3]=%p (count=%u)\n",
+         NtCurrentTeb(), pointers,
+         tls_module_count > 0 ? pointers[0] : NULL,
+         tls_module_count > 1 ? pointers[1] : NULL,
+         tls_module_count > 2 ? pointers[2] : NULL,
+         tls_module_count > 3 ? pointers[3] : NULL,
+         tls_module_count );
     return STATUS_SUCCESS;
 }
 
@@ -1645,6 +2185,22 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
 
     dir = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_TLS, &dirsize );
     if (!dir || !dir->AddressOfCallBacks) return;
+
+    {   /* ml704 [tls-life]: prove the callbacks actually run, and how many.
+         * MSVC images register dynamic initialisers here; if these never fire,
+         * globals stay zero and the failure surfaces far away. */
+        static int n_cb;
+        if (n_cb < 24)
+        {
+            const PIMAGE_TLS_CALLBACK *c = (const PIMAGE_TLS_CALLBACK *)dir->AddressOfCallBacks;
+            int cnt = 0;
+
+            while (c[cnt]) cnt++;
+            n_cb++;
+            ERR( "[tls-life] ml704 RUN callbacks module=%p reason=%u count=%d first=%p\n",
+                 module, reason, cnt, cnt ? (void *)c[0] : NULL );
+        }
+    }
 
     for (callback = (const PIMAGE_TLS_CALLBACK *)dir->AddressOfCallBacks; *callback; callback++)
     {
@@ -2055,6 +2611,163 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
 /******************************************************************
  *		LdrGetProcedureAddress  (NTDLL.@)
  */
+#ifdef __arm64ec__
+/* ml734: Theorafile call tracer.
+ *
+ * The intro decodes and plays, the stream reaches a clean end of file after
+ * 37,530 reads and the decoder stops reading -- yet the game never leaves
+ * VideoContext. File EOF is not decoder EOS, so the open question is whether
+ * tf_eos() is called at all, and what it returns. A call counter cannot answer
+ * that: "called 900 times" fits both "returns false forever" and "returns true
+ * and the managed side ignores it". Only the return value separates them, so
+ * the wrappers in tftrace-x64.dll call through and capture RAX.
+ *
+ * Interception happens here rather than by rewriting libtheorafile's export
+ * address table, because an EAT entry is a UINT32 RVA resolved as base+rva and
+ * therefore cannot address a wrapper that lives in another module below it.
+ * Here the substitution is an absolute pointer with no such constraint, needs
+ * no hand-built stubs, and no raw executable allocation that FEX never
+ * registered.
+ *
+ * Opt-in. With MADEIRA_TF_TRACE unset this file behaves exactly as before. */
+static const char * const tft_names[5] =
+    { "tf_fopen", "tf_readvideo", "tf_readaudio", "tf_eos", "tf_close" };
+static const char * const tft_wrap_names[5] =
+    { "tft_tf_fopen", "tft_tf_readvideo", "tft_tf_readaudio", "tft_tf_eos", "tft_tf_close" };
+
+/* ml736: the same machinery, second target. FNA streams the cutscene's audio
+ * through FAudio, and the cutscene is silent while the splash is not, so the
+ * source-voice queue is where playback completion is decided. */
+static const char * const fa_names[6] =
+    { "FAudio_CreateSourceVoice", "FAudioSourceVoice_Start",
+      "FAudioSourceVoice_SubmitSourceBuffer", "FAudioSourceVoice_GetState",
+      "FAudioSourceVoice_Stop", "FAudioVoice_DestroyVoice" };
+static const char * const fa_wrap_names[6] =
+    { "fa_CreateSourceVoice", "fa_Start", "fa_SubmitSourceBuffer",
+      "fa_GetState", "fa_Stop", "fa_DestroyVoice" };
+static HMODULE fa_target;
+static void  **fa_real_slots;
+static void   *fa_wrappers[6];
+static int     fa_ready, fa_beaconed[6];
+
+static HMODULE tft_target;             /* libtheorafile.dll base, 0 until seen */
+static HMODULE tft_tracer;             /* the pinned tracer module */
+static void  **tft_real_slots;         /* tracer's tft_real[] */
+static void   *tft_wrappers[5];
+static int     tft_ready, tft_beaconed[5];
+
+static int tft_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_TF_TRACE" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        on = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '1');
+    }
+    return on;
+}
+
+/* ml736: loading the tracer is shared by both hooks and must not depend on
+ * which target module loads first. The audio library loads roughly 9,000 log
+ * lines BEFORE the video decoder, so an earlier version that only loaded the
+ * tracer from the decoder's hook found nothing when the audio hook ran, bailed,
+ * and never retried -- the audio trace silently never armed. Load on demand
+ * from whichever hook arrives first. */
+static HMODULE tft_ensure_tracer(void)
+{
+    UNICODE_STRING dll;
+    HMODULE tracer = NULL;
+    unsigned int st;
+
+    if (tft_tracer) return tft_tracer;
+    if (!tft_enabled()) return NULL;
+    RtlInitUnicodeString( &dll, L"tftrace-x64.dll" );
+    if ((st = LdrLoadDll( NULL, 0, &dll, &tracer )) || !tracer)
+    {
+        ERR( "[tf-trace] ml734 tracer FAILED to load: %08x -- tracing OFF\n", st );
+        return NULL;
+    }
+    /* Pinned for the life of the process: the wrappers hold pointers into it. */
+    LdrAddRefDll( LDR_ADDREF_DLL_PIN, tracer );
+    tft_tracer = tracer;
+    return tracer;
+}
+
+/* Called once libtheorafile has finished loading -- never from inside
+ * LdrGetProcedureAddress, so the loader is not re-entered while resolving. */
+static void tft_attach( HMODULE tf_base )
+{
+    HMODULE tracer;
+    int i;
+
+    if (!tft_enabled() || tft_ready) return;
+    tft_target = tf_base;
+    if (!(tracer = tft_ensure_tracer())) return;
+
+    for (i = 0; i < 5; i++)
+    {
+        ANSI_STRING an;
+        RtlInitAnsiString( &an, tft_wrap_names[i] );
+        if (LdrGetProcedureAddress( tracer, &an, 0, &tft_wrappers[i] ))
+        {
+            ERR( "[tf-trace] ml734 missing wrapper %s -- tracing OFF\n", tft_wrap_names[i] );
+            return;
+        }
+    }
+    {
+        ANSI_STRING an;
+        void *p = NULL;
+        RtlInitAnsiString( &an, "tft_real" );
+        if (LdrGetProcedureAddress( tracer, &an, 0, &p ) || !p)
+        {
+            ERR( "[tf-trace] ml734 missing tft_real -- tracing OFF\n" );
+            return;
+        }
+        tft_real_slots = p;
+    }
+    tft_ready = 1;
+    ERR( "[tf-trace] ml734 ARMED target=%p tracer=%p tft_real=%p\n",
+         tf_base, tracer, tft_real_slots );
+}
+
+/* Armed when FAudio loads, using the tracer the decoder hook already pinned.
+ * If the decoder never loads, the audio hook simply never arms -- both are
+ * diagnostics for the same wall. */
+static void fa_attach( HMODULE base )
+{
+    int i;
+    if (fa_ready) return;
+    if (!tft_ensure_tracer()) return;
+    fa_target = base;
+    for (i = 0; i < 6; i++)
+    {
+        ANSI_STRING an;
+        RtlInitAnsiString( &an, fa_wrap_names[i] );
+        if (LdrGetProcedureAddress( tft_tracer, &an, 0, &fa_wrappers[i] ))
+        {
+            ERR( "[fa-trace] ml736 missing wrapper %s -- audio tracing OFF\n", fa_wrap_names[i] );
+            return;
+        }
+    }
+    {
+        ANSI_STRING an;
+        void *p = NULL;
+        RtlInitAnsiString( &an, "fa_real" );
+        if (LdrGetProcedureAddress( tft_tracer, &an, 0, &p ) || !p)
+        {
+            ERR( "[fa-trace] ml736 missing fa_real -- audio tracing OFF\n" );
+            return;
+        }
+        fa_real_slots = p;
+    }
+    fa_ready = 1;
+    ERR( "[fa-trace] ml736 ARMED target=%p fa_real=%p\n", base, fa_real_slots );
+}
+#endif  /* __arm64ec__ */
+
 NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
                                        ULONG ord, PVOID *address)
 {
@@ -2068,10 +2781,50 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
     else if ((context.exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT,
                                                               &context.exp_size )))
     {
-        if (name)
-            ret = find_named_export( &context, name->Buffer, -1, (FARPROC *)address );
+        FARPROC proc = NULL;
+        ret = name ? find_named_export( &context, name->Buffer, -1, &proc )
+                   : find_ordinal_export( &context, ord - context.exports->Base, &proc );
+        if (!ret)
+        {
+            *address = proc;
+            ret = STATUS_SUCCESS;
+#ifdef __arm64ec__
+            /* Substitute only for the exact module and exact export name;
+             * ordinal lookups and every other module are untouched. The real
+             * pointer is captured first, so a failed resolve can never leave a
+             * wrapper pointing at nothing. */
+            if (tft_ready && name && name->Buffer && module == tft_target)
+            {
+                int i;
+                for (i = 0; i < 5; i++)
+                {
+                    if (strcmp( name->Buffer, tft_names[i] )) continue;
+                    tft_real_slots[i] = proc;
+                    *address = tft_wrappers[i];
+                    if (!tft_beaconed[i]++)
+                        ERR( "[tf-trace] ml734 REDIRECT %s real=%p -> wrapper=%p\n",
+                             tft_names[i], proc, tft_wrappers[i] );
+                    break;
+                }
+            }
+            if (fa_ready && name && name->Buffer && module == fa_target)
+            {
+                int i;
+                for (i = 0; i < 6; i++)
+                {
+                    if (strcmp( name->Buffer, fa_names[i] )) continue;
+                    fa_real_slots[i] = proc;
+                    *address = fa_wrappers[i];
+                    if (!fa_beaconed[i]++)
+                        ERR( "[fa-trace] ml736 REDIRECT %s real=%p -> wrapper=%p\n",
+                             fa_names[i], proc, fa_wrappers[i] );
+                    break;
+                }
+            }
+#endif
+        }
         else
-            ret = find_ordinal_export( &context, ord - context.exports->Base, (FARPROC *)address );
+
 
         if (ret) WARN( "%s (ordinal %lu) not found in %s\n", debugstr_a(name ? name->Buffer : NULL),
                        ord, debugstr_us(&context.importer->ldr.FullDllName) );
@@ -2827,6 +3580,36 @@ static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_nam
 #endif
     if (NT_SUCCESS(status)) status = build_module( load_path, nt_name, &module, image_info, id,
                                                    flags, system, redirected, pwm );
+#ifdef __arm64ec__
+    /* iOS-Madeira ml709: tell the emulator this image's code is executable, here rather
+     * than relying on NtMapViewOfSection's notification -- that one never fires in a
+     * child pseudo-process, leaving every native x64 dependency unregistered until the
+     * first one FEX is asked to execute dies on a synthetic NOEXEC SIGSEGV. This is the
+     * point where mapping, relocation and imports have all succeeded and no DllMain has
+     * run yet. See arm64ec_notify_image_map(). */
+    if (NT_SUCCESS(status) && *pwm) arm64ec_notify_image_map( (*pwm)->ldr.DllBase );
+    /* ml734: arm the Theorafile tracer once its target has finished loading.
+     * Done here, not inside LdrGetProcedureAddress, so loading the tracer never
+     * re-enters the resolver. */
+    /* ml737: name every module this hook actually observes. The audio hook
+     * never armed and never printed even its own failure line, which means
+     * fa_attach() was not reached at all -- so the question is no longer why it
+     * bailed but whether this code path sees that module's load. Guessing at
+     * that has already cost two runs. Bounded. */
+    if (NT_SUCCESS(status) && *pwm && (*pwm)->ldr.BaseDllName.Buffer && tft_enabled())
+    {
+        static int seen;
+        if (seen++ < 80)
+            ERR( "[ldr-see] ml737 #%d %s base=%p\n", seen,
+                 debugstr_w((*pwm)->ldr.BaseDllName.Buffer), (*pwm)->ldr.DllBase );
+    }
+    if (NT_SUCCESS(status) && *pwm && (*pwm)->ldr.BaseDllName.Buffer &&
+        !wcsnicmp( (*pwm)->ldr.BaseDllName.Buffer, L"libtheorafile", 13 ))
+        tft_attach( (*pwm)->ldr.DllBase );
+    if (NT_SUCCESS(status) && *pwm && (*pwm)->ldr.BaseDllName.Buffer &&
+        !wcsnicmp( (*pwm)->ldr.BaseDllName.Buffer, L"FAudio", 6 ))
+        fa_attach( (*pwm)->ldr.DllBase );
+#endif
     if (status && module) NtUnmapViewOfSection( NtCurrentProcess(), module );
     return status;
 }
@@ -3251,6 +4034,43 @@ done:
 }
 
 /***********************************************************************
+ *	madeira_force_builtin_dll
+ *
+ * Madeira: the touch and paired controllers reach Windows programs through
+ * the builtin XInput, which asks win32u for the host's controller state.
+ * Games often ship Microsoft's redistributable xinput1_3.dll next to the
+ * exe. The application directory is searched first, and the iOS unix loader
+ * never replaces a native image with the builtin (load_builtin in Madeira's
+ * loader_ios.c returns STATUS_IMAGE_ALREADY_LOADED), so that native copy is
+ * loaded, finds no XUSB device and reports no controllers. With Wine's
+ * default load order the builtin would be used, so search system32 for
+ * these names. MADEIRA_NATIVE_XINPUT=1 restores the normal search.
+ */
+static BOOL madeira_force_builtin_dll( const WCHAR *name )
+{
+    static const WCHAR * const names[] =
+    {
+        L"xinput1_1.dll", L"xinput1_2.dll", L"xinput1_3.dll", L"xinput1_4.dll",
+        L"xinput9_1_0.dll", L"xinputuap.dll",
+    };
+    static int native = -1;
+    unsigned int i;
+
+    if (native < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_NATIVE_XINPUT" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        native = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '1');
+    }
+    if (native) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+        if (!wcsicmp( name, names[i] )) return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
  *	find_dll_file
  *
  * Find the file (or already loaded module) for a given dll name.
@@ -3301,6 +4121,11 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
 
     if (RtlDetermineDosPathNameType_U( libname ) == RtlPathTypeRelative)
     {
+        if (madeira_force_builtin_dll( libname ))
+        {
+            TRACE( "%s: searching system32 only, for the builtin\n", debugstr_w(libname) );
+            load_path = system_dir;
+        }
         status = search_dll_file( load_path, libname, nt_name, pwm, mapping, image_info, id );
         switch (status)
         {
@@ -3317,6 +4142,40 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
         status = open_dll_file( nt_name, pwm, mapping, image_info, id );
 
     if (status == STATUS_NOT_SUPPORTED) status = STATUS_INVALID_IMAGE_FORMAT;
+
+#ifdef __arm64ec__
+    /* iOS-Madeira mixed-arch pseudo-processes: in a native-ARM64 session the
+     * shared system32 farm serves ARM64 binaries for colliding names, which
+     * an AMD64 child (running this EC ntdll privately) cannot load. Fall
+     * back to C:\windows\sysx64, a farm of the full ARM64EC DLL set —
+     * Windows' own SysWOW64 pattern. EC sessions' system32 already serves
+     * EC binaries, so the retry only ever fires in mixed mode. */
+    if (status == STATUS_INVALID_IMAGE_FORMAT || status == STATUS_DLL_NOT_FOUND)
+    {
+        static const WCHAR sysx64W[] = L"\\??\\C:\\windows\\sysx64\\";
+        WCHAR buf[MAX_PATH];
+        UNICODE_STRING alt;
+        const WCHAR *base = libname, *p;
+        for (p = libname; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+        if (wcslen( base ) + ARRAY_SIZE( sysx64W ) + 4 < MAX_PATH)
+        {
+            wcscpy( buf, sysx64W );
+            wcscat( buf, base );
+            if (!wcschr( base, '.' )) wcscat( buf, L".dll" );
+            RtlInitUnicodeString( &alt, buf );
+            if (!open_dll_file( &alt, pwm, mapping, image_info, id ))
+            {
+                if (nt_name->Buffer) RtlFreeUnicodeString( nt_name );
+                if (RtlCreateUnicodeString( nt_name, buf ))
+                {
+                    ERR( "mixed-arch fallback: %s -> %s\n", debugstr_w(libname), debugstr_w(buf) );
+                    status = STATUS_SUCCESS;
+                }
+                else status = STATUS_NO_MEMORY;
+            }
+        }
+    }
+#endif
 
     RtlFreeHeap( GetProcessHeap(), 0, fullname );
     if (wow64_old_value) RtlWow64EnableFsRedirectionEx( 1, &wow64_old_value );
@@ -3386,7 +4245,62 @@ done:
     if (nts == STATUS_SUCCESS)
         TRACE("Loaded module %s at %p\n", debugstr_us(&nt_name), (*pwm)->ldr.DllBase);
     else
+    {
+        /* iOS-Madeira ml336: NAME THE DLL THAT ISN'T THERE.
+         *
+         * The webhelper dies in Chromium's delay-load FAILURE hook (int3; ud2 next to the
+         * "DelayLoad-ModuleName" crash key). ml335 ruled out the export theory: the farm
+         * relinked all 83 DLLs, so the new user32!GetPointerDevice IS deployed, and its
+         * FIXME never printed -- CEF never called it. So the failure is dliFailLoadLib, a
+         * DLL that cannot be LOADED. libcef delay-loads 45 DLLs and we ship only 20 of
+         * them; any of the other 25 could be the fatal one, and guessing among 25 is not a
+         * plan. Chromium's own helper (__delayLoadHelper2, linked into libcef) resolves
+         * these with LoadLibrary, which lands here, so this is the one funnel every
+         * candidate must pass through.
+         *
+         * Capped: apps probe optional DLLs constantly, so this is noisy by nature -- but
+         * the fatal one is whatever appears last before the crash. */
+        static int ldrfail_n;
+        /* ml718: the 60-line cap is process-wide and hid a fatal dependency.
+         *
+         * Marvel Cosmic Invasion exits cleanly at startup because steam_api64.dll never
+         * loads -- it statically imports XINPUT1_4.dll (ordinals 2/3, XInputGetState and
+         * XInputSetState) and no xinput was shipped. That failure happens well after the
+         * cap is reached, so nothing was logged and the absence looked like "never
+         * attempted" rather than "suppressed". Silence from a capped probe is not
+         * evidence; that mistake has now cost more than one run.
+         *
+         * Names that carry a whole subsystem get an uncapped line. Keep the list small
+         * and specific -- this is a funnel every LoadLibrary passes through. */
+        {
+            const WCHAR *base = libname;
+            const WCHAR *p2;
+            int always = 0;
+            for (p2 = libname; *p2; p2++) if (*p2 == '\\' || *p2 == '/') base = p2 + 1;
+            /* ml721: graphics names added. Marvel Cosmic Invasion dies with FNA3D's own
+             * "No supported FNA3D driver found!", i.e. every backend failed its probe --
+             * but no find_dll_file line for d3d11/dxgi appears, so we cannot tell "never
+             * requested" from "requested and failed". The 60-line cap has already
+             * destroyed that distinction twice, and both times I read the silence as
+             * absence. The .drv names matter too: if SDL's video subsystem never comes up,
+             * EVERY FNA3D driver fails its PrepareWindowAttributes, which fits the
+             * evidence better than D3D11 specifically being rejected. */
+            if (!wcsnicmp( base, L"xinput", 6 ) || !wcsnicmp( base, L"steam_api", 9 ) ||
+                !wcsnicmp( base, L"d3d11", 5 )  || !wcsnicmp( base, L"dxgi", 4 ) ||
+                !wcsnicmp( base, L"winemetal", 9 ) || !wcsnicmp( base, L"d3d10", 5 ) ||
+                !wcsnicmp( base, L"opengl32", 8 ) || !wcsnicmp( base, L"d3dcompiler", 11 ) ||
+                wcsstr( base, L".drv" ))
+                always = 1;
+            if (always)
+                ERR( "[dll-missing] ml718 UNCAPPED %s status=%08x (subsystem dependency)\n",
+                     debugstr_w(libname), (unsigned)nts );
+        }
+        if (ldrfail_n++ < 60)
+            ERR( "[dll-missing] rev=ml336 #%d %s status=%08x -- if the webhelper dies right"
+                 " after this, it is the delay-load Chromium kills the process over\n",
+                 ldrfail_n, debugstr_w(libname), (unsigned)nts );
         WARN("Failed to load module %s; status=%lx\n", debugstr_w(libname), nts);
+    }
 
     if (mapping) NtClose( mapping );
     RtlFreeUnicodeString( &nt_name );
@@ -3450,6 +4364,117 @@ NTSTATUS CDECL wine_server_handle_to_fd( HANDLE handle, unsigned int access, int
 /******************************************************************
  *		LdrLoadDll (NTDLL.@)
  */
+/*************************************************************************
+ *  iOS-Madeira ml701 [iat-life] - stage 2 of the IAT slot-lifecycle probe.
+ *
+ * Stage 1 reports a slot that was never bound to anything.  This one reports
+ * a slot that is NULL *right now*, sweeping every loaded module after each
+ * successful LdrLoadDll, so a slot that bound fine and was zeroed later is
+ * both caught and bracketed in time (the `when` tag names the load that had
+ * just completed).  Together they separate: never bound / bound then zeroed.
+ *
+ * Only descriptors carrying an OriginalFirstThunk are walked - without an ILT
+ * there is no way to tell a zeroed slot from the table terminator, and
+ * inventing one would manufacture false positives.  Deduped per (module,
+ * slot) so one persistent zero cannot flood the cap.
+ *
+ * iOS-Madeira: guarded on __arm64ec__ like every other
+ * xlate_ios_jit user in this file.  The JIT-pool translation hook only exists
+ * in the arm64ec build; without the guard the i386 and plain-aarch64 PE ntdll
+ * builds fail to link with "undefined symbol: xlate_ios_jit".
+ */
+#ifdef __arm64ec__
+static void iat_life_sweep( const char *when )
+{
+    extern void *xlate_ios_jit( void *ptr );
+    static struct { const void *base; ULONG rva; } seen[64];
+    static int nseen, sweeps, reports;
+    LIST_ENTRY *list, *entry;
+    int n_mod = 0, n_slot = 0, n_pool = 0, n_pezero = 0, n_poolzero = 0;
+
+    if (sweeps >= 512 || reports >= 48) return;
+    sweeps++;
+
+    list = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
+    for (entry = list->Flink; entry != list && reports < 48; entry = entry->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        const IMAGE_IMPORT_DESCRIPTOR *descr;
+        ULONG size;
+
+        if (!mod->DllBase) continue;
+        descr = RtlImageDirectoryEntryToData( mod->DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size );
+        if (!descr) continue;
+
+        for (; descr->Name && descr->FirstThunk && reports < 48; descr++)
+        {
+            const char *dll = get_rva( mod->DllBase, descr->Name );
+            const IMAGE_THUNK_DATA *ilt;
+            IMAGE_THUNK_DATA *iat;
+            int i;
+
+            if (!descr->OriginalFirstThunk) continue;
+            ilt = get_rva( mod->DllBase, descr->OriginalFirstThunk );
+            iat = get_rva( mod->DllBase, descr->FirstThunk );
+
+            for (i = 0; ilt[i].u1.Ordinal && reports < 48; i++)
+            {
+                void *slot = &iat[i].u1.Function, *pslot;
+                ULONG_PTR pe_val = iat[i].u1.Function, pool_val = pe_val;
+                ULONG slot_rva;
+                int j, dup = 0, has_pool = 0;
+                const char *kind;
+
+                n_slot++;
+
+                /* ml233's note applies here: the pool copy is taken at MAP time,
+                 * before imports bind, so it is only meaningful AFTER init — which
+                 * is exactly when this sweep runs.  The guest executes one of these
+                 * two views; a zero in EITHER is a branch-to-zero waiting to happen,
+                 * and checking only the PE side (as the first cut of this probe did)
+                 * cannot see a stale pool slot at all. */
+                pslot = xlate_ios_jit( slot );
+                if (pslot && pslot != slot) { has_pool = 1; n_pool++; pool_val = *(ULONG_PTR *)pslot; }
+
+                if (pe_val && !(has_pool && !pool_val)) continue;   /* both views fine */
+                if (!pe_val) n_pezero++;
+                if (has_pool && !pool_val) n_poolzero++;
+
+                slot_rva = (ULONG)((const char *)&iat[i] - (const char *)mod->DllBase);
+                for (j = 0; j < nseen; j++)
+                    if (seen[j].base == mod->DllBase && seen[j].rva == slot_rva) { dup = 1; break; }
+                if (dup) continue;
+                if (nseen < 64) { seen[nseen].base = mod->DllBase; seen[nseen].rva = slot_rva; nseen++; }
+
+                kind = !pe_val ? (has_pool && !pool_val ? "BOTH-ZERO" : "PE-ZERO") : "POOL-ZERO";
+                reports++;
+                if (IMAGE_SNAP_BY_ORDINAL(ilt[i].u1.Ordinal))
+                    ERR( "[iat-life] ml701 %s after=%s importer=%s imp=%s.#%d slotRVA=0x%lx pe=%p pool=%p(%s)\n",
+                         kind, when, debugstr_w(mod->BaseDllName.Buffer), dll,
+                         (int)IMAGE_ORDINAL(ilt[i].u1.Ordinal), (unsigned long)slot_rva,
+                         (void *)pe_val, (void *)pool_val, has_pool ? "live" : "no-pool-copy" );
+                else
+                {
+                    const IMAGE_IMPORT_BY_NAME *pn = get_rva( mod->DllBase, (DWORD)ilt[i].u1.AddressOfData );
+                    ERR( "[iat-life] ml701 %s after=%s importer=%s imp=%s.%s slotRVA=0x%lx pe=%p pool=%p(%s)\n",
+                         kind, when, debugstr_w(mod->BaseDllName.Buffer), dll,
+                         (const char *)pn->Name, (unsigned long)slot_rva,
+                         (void *)pe_val, (void *)pool_val, has_pool ? "live" : "no-pool-copy" );
+                }
+            }
+        }
+        n_mod++;
+    }
+
+    /* Self-calibration beacon: without this, "no [iat-life] lines" is
+     * indistinguishable from "the probe never ran".  Printed for the first few
+     * sweeps and then every 32nd, so coverage is provable without flooding. */
+    if (sweeps <= 3 || !(sweeps % 32))
+        ERR( "[iat-life] ml701 sweep#%d after=%s modules=%d slots=%d pooled=%d pe0=%d pool0=%d\n",
+             sweeps, when, n_mod, n_slot, n_pool, n_pezero, n_poolzero );
+}
+#endif  /* __arm64ec__ */
+
 NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_flags,
                                              const UNICODE_STRING *libname, HMODULE* hModule)
 {
@@ -3476,12 +4501,32 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
 
     if (nts == STATUS_SUCCESS)
     {
+#ifdef __arm64ec__
+        /* ml601: the ec-recheck re-read that used to run here is gone — it dereferenced
+         * cached IAT slots belonging to modules that may since have unloaded. */
+        /* ml318: eager-resolve delay imports for already-loaded targets BEFORE any code
+         * in the new module tree runs -- the first call through a lazy slot is
+         * unsalvageable (see ios_eager_delay_resolve). */
+        { void ios_eager_delay_resolve( const char * ); ios_eager_delay_resolve( "ldrload" ); }
+#endif
         nts = process_attach( wm->ldr.DdagNode, NULL );
         if (nts != STATUS_SUCCESS)
         {
             LdrUnloadDll(wm->ldr.DllBase);
             wm = NULL;
         }
+#ifdef __arm64ec__
+        else
+        {
+            char tag[64];
+            const WCHAR *bn = wm->ldr.BaseDllName.Buffer;
+            unsigned int k = 0;
+
+            while (bn && bn[k] && k < sizeof(tag) - 1) { tag[k] = (char)bn[k]; k++; }
+            tag[k] = 0;
+            iat_life_sweep( tag );   /* ml701 [iat-life] stage 2 */
+        }
+#endif
     }
     if (wm) *hModule = wm->ldr.DllBase;
 
@@ -3877,11 +4922,126 @@ void* WINAPI LdrResolveDelayLoadedAPI( void* base, const IMAGE_DELAYLOAD_DESCRIP
     }
     if (!nts)
     {
+#ifdef __arm64ec__
+        /* iOS-Madeira ml237 ROOT-CAUSE FIX. import_dll redirects EC->EC imports from the
+         * x64 .hexpthk export thunk to the ARM64-native target; the DELAY-LOAD path never
+         * did, so it stored the thunk. Measured: every rpcrt4 delay import resolved to
+         * base+0x60800 (NdrClientCall2's FFS thunk) with IsEcCode(fp)=0.
+         *
+         * Consequence: sechost's stub hands that address to __os_arm64x_check_icall, which
+         * correctly sees non-EC code and selects $iexit_thunk$cdecl$i8$varargs. That thunk
+         * does `stp x4,x5,[sp,#0x20]`, depositing the VARIADIC DESCRIPTOR (x4 = pointer to
+         * the stack args, x5 = their size) into the x64 arg5/arg6 home slots. NdrClientCall2
+         * then reads the descriptor as arguments, so ROpenSCManagerW saw dwDesiredAccess = a
+         * pointer and lpScHandle = 0x10 -- the SIZE -- and wrote through 0x10. That is the
+         * ccontext == 0x10 crash, livelocking 3500+ times and gating whether a run reaches
+         * CEF at all.
+         *
+         * Only variadic callees are affected: non-variadic entry thunks never read x4, so
+         * everything except RPC worked. Gate on the importer being EC, exactly as
+         * import_dll does. */
+        if (arm64ec_get_module_metadata( base ))
+        {
+            const IMAGE_ARM64EC_METADATA *tgt_metadata = arm64ec_get_module_metadata( *phmod );
+
+            if (tgt_metadata) fp = (FARPROC)arm64ec_redirect_ptr( *phmod, fp, tgt_metadata );
+        }
+#endif
         pIAT[id].u1.Function = (ULONG_PTR)fp;
+#ifdef __arm64ec__
+        /* iOS-Madeira ml317 -- the ml236 bug, finally closed. The store above lands in the
+         * PE image's .data, but the checker stub that consumes this slot executes from the
+         * module's JIT-POOL COPY and reads the CLONED .data, which nothing ever updated:
+         * delay-load resolution happens lazily at RUNTIME, after every IAT-sync pass has
+         * already run (unlike regular binds, which ios_ec_recheck_iat showed healed by
+         * attach time). ml317's pool dump proved it: sechost's aux slot for NdrClientCall2
+         * still held the unresolved lazy-thunk address at end of run while the PE-side
+         * slot was resolved. Consequence: EVERY call kept taking the unresolved x64 lazy
+         * path through emulation with a NATIVE caller frame, losing the x4/x5 varargs
+         * descriptor exactly as ml236 described -- NdrClientCall2's ccontext == 0x10 == x5
+         * (the stack-args SIZE), the SCM RPC failure that made steam.exe give up (exit 1).
+         *
+         * Fix: write the POOL-side slot as well. Pool-copy .data is writable -- native
+         * code running from copies writes its own globals through pc-relative addressing
+         * constantly, so a plain store is safe. First call through a still-unresolved slot
+         * remains corrupt (the frame is already mangled by the time the resolver runs);
+         * every later call reads the healed slot, sees EC code, and calls natively with
+         * x4/x5 intact. */
+        {
+            extern void *xlate_ios_jit( void *ptr );
+            void *slot = &pIAT[id].u1.Function;
+            void *pslot = xlate_ios_jit( slot );
+            if (pslot && pslot != slot) *(volatile ULONG_PTR *)pslot = (ULONG_PTR)fp;
+            {
+                static int dl_n;
+                if (dl_n < 12 && name && strstr( name, "rpcrt4" ))
+                {
+                    dl_n++;
+                    ERR( "[ec-delay] %s ord/name id=%d fp=%p IsEcCode(fp)=%d slot=%p poolslot=%p %s\n",
+                         name, (int)id, fp, (int)RtlIsEcCode( (ULONG_PTR)fp ), slot, pslot,
+                         (pslot && pslot != slot) ? "POOL-SYNCED" : "(no pool copy)" );
+                }
+            }
+        }
+#endif
         return fp;
     }
 
 fail:
+    /* iOS-Madeira ml334: NAME THE FAILING DELAY-LOAD.
+     *
+     * ml332/ml333's fatal is libcef executing `int3; ud2` -- Chromium's IMMEDIATE_CRASH()
+     * -- from a routine that first stores the crash key string "DelayLoad-ModuleName"
+     * (identified by disassembling the device's own cef.win64/libcef.dll at the faulting
+     * RVA). That is Chromium's delay-load FAILURE hook: when a delay-load cannot be
+     * resolved it records the module name and deliberately kills the process. So CEF is
+     * not crashing on a translation bug -- it is telling us a DLL or export is missing.
+     *
+     * Nothing currently logs which one: the [ec-delay] probe above only fires on SUCCESS
+     * and only for rpcrt4, and ios_eager_delay_resolve reports failed=0 because it skips
+     * targets that are not already loaded. Log every failure with the importer, the target
+     * DLL, the specific import, and the status, so the missing piece is named instead of
+     * guessed at. Unconditional (no cap): these are fatal, so there will be very few. */
+    {
+        const char *imp = "?";
+        char ordbuf[24];
+
+        if (IMAGE_SNAP_BY_ORDINAL(pINT[id].u1.Ordinal))
+        {
+            unsigned int o = LOWORD(pINT[id].u1.Ordinal), p = 0;
+            ordbuf[p++] = '#';
+            if (o >= 10000) ordbuf[p++] = '0' + (o / 10000) % 10;
+            if (o >= 1000)  ordbuf[p++] = '0' + (o / 1000) % 10;
+            if (o >= 100)   ordbuf[p++] = '0' + (o / 100) % 10;
+            if (o >= 10)    ordbuf[p++] = '0' + (o / 10) % 10;
+            ordbuf[p++] = '0' + o % 10;
+            ordbuf[p] = 0;
+            imp = ordbuf;
+        }
+        else
+        {
+            const IMAGE_IMPORT_BY_NAME *iibn = get_rva( base, pINT[id].u1.AddressOfData );
+            imp = (const char *)iibn->Name;
+        }
+        ERR( "[delay-fail] rev=ml334 importer=%p target=%s import=%s status=%08x hmod=%p"
+             " -- Chromium's DelayLoad-ModuleName hook kills the process on this\n",
+             base, debugstr_a(name), debugstr_a(imp), nts, *phmod );
+        /* madeira-bcd: [import-stub] (tools/patch-wine-loader-import-diag.py, round 660 M093): the file the target was loaded from and its export table */
+        if (*phmod)
+        {
+            WINE_MODREF *target = get_modref( *phmod );
+
+            if (target)
+            {
+                const char *what = wine_dbg_sprintf( "detail: %s.%s", debugstr_a(name), debugstr_a(imp) );
+
+                ios_import_probe( "[delay-fail]", what, get_modref( base ),
+                                  target, IMAGE_SNAP_BY_ORDINAL(pINT[id].u1.Ordinal) ? NULL : imp,
+                                  LOWORD(pINT[id].u1.Ordinal) );
+            }
+        }
+    }
+
     delayinfo.Size = sizeof(delayinfo);
     delayinfo.DelayloadDescriptor = desc;
     delayinfo.ThunkAddress = addr;
@@ -3954,6 +5114,72 @@ void WINAPI LdrShutdownThread(void)
     /* don't do any detach calls if process is exiting */
     if (process_detaching) return;
 
+#if defined(__aarch64__) || defined(__arm64ec__)
+    /* this diagnostic reads ARM64's CHPE area, absent from an i386 TEB */
+    /* iOS-Madeira ml843 [detach-probe]: is the FEX emulator stack top already
+     * sitting in this thread's TLS BEFORE any detach cleanup runs?
+     *
+     * Two fresh UE5 runs died in the engine allocator freeing exactly this
+     * thread's EmulatorStackBase during thread detach. If the value is already
+     * in a TLS slot, an FLS slot or the static TLS block here, the allocator was
+     * handed it by whoever wrote that slot; if it is absent here and present at
+     * the fatal, the detach path itself introduced it. Placed ABOVE the FLS
+     * pass on purpose: that is the first cleanup that runs per-thread
+     * destructors. Passive, bounded, fault-safe reads only. */
+    {
+        static LONG probed;
+        if (InterlockedIncrement( &probed ) <= 12)
+        {
+            CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+            ULONG_PTR top = area ? (ULONG_PTR)area->EmulatorStackBase : 0;
+            ULONG_PTR alo = (ULONG_PTR)area, ahi = alo + 0x58;
+            unsigned hits = 0, k, b;
+            void **blocks = NtCurrentTeb()->ThreadLocalStoragePointer;
+
+#define IOS_DP_CHECK(val, fmt, ...) do { ULONG_PTR v_ = (ULONG_PTR)(val); \
+                if (v_ && (v_ == top || (area && v_ >= alo && v_ < ahi))) { hits++; \
+                    ERR( "[detach-probe] ml843   " fmt " = %p %s\n", __VA_ARGS__, (void *)v_, \
+                         v_ == top ? "== EMULATOR STACK TOP" : "points INTO the CPU area" ); } } while (0)
+
+            for (k = 0; k < 64; k++) IOS_DP_CHECK( NtCurrentTeb()->TlsSlots[k], "TlsSlots[%u]", k );
+            if (NtCurrentTeb()->TlsExpansionSlots)
+                for (k = 0; k < 1024; k++)
+                    IOS_DP_CHECK( NtCurrentTeb()->TlsExpansionSlots[k], "TlsExpansionSlots[%u]", k );
+            if (NtCurrentTeb()->FlsSlots)
+                for (k = 0; k < 128; k++)
+                    IOS_DP_CHECK( ((void **)NtCurrentTeb()->FlsSlots)[k], "FlsSlots[%u]", k );
+            for (b = 0; blocks && b < tls_module_count && b < 8; b++)
+            {
+                ULONG_PTR blk[128];
+                SIZE_T got = 0;
+                if (!blocks[b]) continue;
+                if (NtReadVirtualMemory( GetCurrentProcess(), blocks[b], blk, sizeof(blk), &got ))
+                    continue;
+                for (k = 0; k < got / sizeof(ULONG_PTR); k++)
+                    IOS_DP_CHECK( blk[k], "static TLS block %u +0x%x", b, (unsigned)(k * 8) );
+            }
+#undef IOS_DP_CHECK
+            ERR( "[detach-probe] ml843 tid=%04x top=%p area=%p tls-blocks=%u hits=%u (before FLS/detach cleanup)\n",
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (void *)top, (void *)area,
+                 blocks ? (unsigned)tls_module_count : 0u, hits );
+            /* ml844: the object at +0x38 is 16 bytes with a destructor that frees
+             * its first word. If +0x40 carries a small count pair the engine's own
+             * array growth stored the pointer (the allocator RETURNED it); if it
+             * is zero, only the pointer word was written -- a stray write. */
+            if (blocks && blocks[0])
+            {
+                ULONG64 q[12]; SIZE_T got = 0;
+                if (!NtReadVirtualMemory( GetCurrentProcess(), blocks[0], q, sizeof(q), &got ) && got == sizeof(q))
+                    ERR( "[detach-probe] ml844   tls0[+00..+58] = %llx %llx %llx %llx %llx %llx | %llx %llx %llx | %llx %llx %llx\n",
+                         (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
+                         (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5],
+                         (unsigned long long)q[6], (unsigned long long)q[7], (unsigned long long)q[8],
+                         (unsigned long long)q[9], (unsigned long long)q[10], (unsigned long long)q[11] );
+            }
+        }
+    }
+
+#endif
     RtlProcessFlsData( NtCurrentTeb()->FlsSlots, 1 );
 
     RtlEnterCriticalSection( &loader_section );
@@ -3975,7 +5201,15 @@ void WINAPI LdrShutdownThread(void)
                             DLL_THREAD_DETACH, NULL );
         }
 
-        if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_THREAD_DETACH );
+        /* ml384: wm can be NULL when a thread runs the WRONG process's ntdll
+         * copy (stale/fallback TEB resolution): the module tree it walks then
+         * belongs to another pseudo-process and misses this PEB's exe. If this
+         * fires, TEB resolution is broken again — do not crash the process. */
+        if (!wm)
+            ERR( "[ldr-shutdown] no modref for image base %p — thread ran another "
+                 "process's ntdll copy? (teb=%p peb=%p)\n",
+                 NtCurrentTeb()->Peb->ImageBaseAddress, NtCurrentTeb(), NtCurrentTeb()->Peb );
+        else if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_THREAD_DETACH );
     }
 
     RtlAcquirePebLock();
@@ -4042,6 +5276,28 @@ static void free_modref( WINE_MODREF *wm )
 
     free_tls_slot( &wm->ldr );
     RtlReleaseActivationContext( wm->ldr.ActivationContext );
+    /* ml709b: DO NOT notify the emulator of the unload from here.
+     *
+     * The symmetric call belongs here in principle -- registering images at the loader
+     * boundary while removing them only at the syscall boundary can strand executable
+     * intervals over a freed image, which a later allocation reusing that address would
+     * inherit. It cannot be done with NotifyUnmapViewOfSection, and doing so froze Book
+     * of the Dead deterministically on its second module unload (avrt.dll):
+     *
+     *   - that API is split-phase. After=false locks and invalidates, the caller then
+     *     performs the real NtUnmapViewOfSection, and After=true unlocks. Calling both
+     *     halves back to back from here inverts the contract.
+     *   - worse, InvalidateContainingSection() takes FEX's CodeInvalidationMutex
+     *     EXCLUSIVELY, and free_modref runs on a thread that is executing translated code
+     *     and therefore already holds that mutex SHARED -- 831 deep in the observed case.
+     *     There is no read-to-write upgrade, so the thread waits on itself forever while
+     *     holding loader_section, and every other thread wedges behind it.
+     *
+     * If loader-driven symmetry is wanted, it needs a dedicated non-blocking API that
+     * queues {tracker, base, generation} here and drains it at a point where the thread
+     * holds no shared code-invalidation lock -- not a reuse of the syscall pair. Do not
+     * "fix" this by making that mutex recursive or by upgrading a read hold in place;
+     * both trade a visible freeze for stale code and corrupt lock accounting. */
     NtUnmapViewOfSection( NtCurrentProcess(), wm->ldr.DllBase );
     if (cached_modref == wm) cached_modref = NULL;
     RtlFreeUnicodeString( &wm->ldr.FullDllName );
@@ -4292,12 +5548,57 @@ static void load_arm64ec_module(void)
         NtClose( key );
     }
 
-    if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
-        (status = arm64ec_process_init( wm->ldr.DllBase )))
+    if ((status = load_dll( NULL, module, 0, &wm, FALSE )))
     {
         ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
+
+    /* Phase 1: set up dispatcher pointers and FEX function pointers BEFORE
+     * the DllMain dependency walk, so that exception dispatch
+     * (KiUserExceptionDispatcher needs __os_arm64x_dispatch_call_no_redirect)
+     * and dispatch_emulation (needs pBeginSimulation) work during DllMain. */
+    if ((status = arm64ec_process_init_dispatchers( wm->ldr.DllBase )))
+    {
+        ERR( "arm64ec_process_init_dispatchers for %s failed, status %lx\n",
+             debugstr_w(module), status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+
+    /* Phase 1.5: attach xtajit64 AND its dependency tree.
+     *
+     * The dependency walk runs ucrtbase/kernel32/etc. DllMains first so
+     * ucrtbase's lock_table[17] is initialized before any FEX CRT constructor
+     * fires (otherwise _lock(17) recurses infinitely).
+     *
+     * CRITICAL on iOS: process_attach() (unlike a bare walk_node_dependencies)
+     * ALSO calls xtajit64's OWN DllMain. walk_node_dependencies attaches only a
+     * node's dependencies (dep->dependency_to), never the node itself. On iOS
+     * the emulator is built with a NO-OP FEX::Windows::InitCRTProcess
+     * (CRT_iOS.cpp) and relies on mingw's default DllMainCRTStartup -> _initterm
+     * to run its C++ static constructors — e.g. libc++'s lazily-resolved
+     * GetSystemTimePreciseAsFileTime pointer that std::chrono::system_clock::now()
+     * calls. Because the root node's DllMain was never invoked, _initterm never
+     * ran, that pointer stayed NULL, and the first system_clock::now() dispatched
+     * an indirect call to 0 -> fault in #arm64x_check_call (x11=0) -> runaway.
+     * On non-iOS FEX runs the ctors from InitCRTProcess (pProcessInit) instead,
+     * and xtajit64's own DllMain is a harmless stub, so attaching the root is
+     * safe there too. Idempotent: process_attach() early-outs on
+     * LDR_PROCESS_ATTACHED. */
+    if ((status = process_attach( wm->ldr.DdagNode, NULL )))
+    {
+        ERR( "process_attach for %s (root+deps) failed, status %lx\n", debugstr_w(module), status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+
+    /* Phase 2: invoke FEX's ProcessInit/ThreadInit. */
+    ERR( "load_arm64ec_module: about to call arm64ec_process_init\n" );
+    if ((status = arm64ec_process_init( wm->ldr.DllBase )))
+    {
+        ERR( "arm64ec_process_init for %s failed, status %lx\n", debugstr_w(module), status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
+    ERR( "load_arm64ec_module: arm64ec_process_init returned cleanly, status=%lx\n", status );
 }
 
 #endif
@@ -4426,6 +5727,78 @@ static void release_address_space(void)
 #endif
 }
 
+#ifdef __arm64ec__
+/* ml390 (task #60): named-section content-sharing self-test.
+ * Steam's webhelper-init handshake is a CSharedMemStream over a named section
+ * (SteamChrome_MasterStream_spid%u): steam.exe creates + writes, webhelper
+ * opens + reads.  On-device an opener has been seen reading ZEROS from an
+ * existing named mapping ("Size on connection ... 1048576, 0").  Replicate the
+ * topology with ntdll only: the first EC process creates the section and
+ * writes a magic pattern (handle and view deliberately leaked so the section
+ * persists), every later EC process opens it and reports what it sees.
+ * MATCH / ZEROS / GARBAGE in the log settles cross-pseudo-process section
+ * sharing directly. */
+static void ios_sectest(void)
+{
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES attr;
+    LARGE_INTEGER sec_size;
+    HANDLE handle = 0;
+    NTSTATUS status, mst;
+    void *base = NULL;
+    SIZE_T view_size = 0;
+    ULONG_PTR pid = (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess;
+    const WCHAR *path = L"\\Sessions\\1\\BaseNamedObjects\\__madeira_sectest";
+
+    RtlInitUnicodeString( &us, path );
+    InitializeObjectAttributes( &attr, &us, OBJ_CASE_INSENSITIVE | OBJ_OPENIF, 0, NULL );
+    sec_size.QuadPart = 0x10000;
+    status = NtCreateSection( &handle, SECTION_ALL_ACCESS, &attr, &sec_size,
+                              PAGE_READWRITE, SEC_COMMIT, 0 );
+    if (status == STATUS_OBJECT_PATH_NOT_FOUND)
+    {
+        path = L"\\BaseNamedObjects\\__madeira_sectest";
+        RtlInitUnicodeString( &us, path );
+        status = NtCreateSection( &handle, SECTION_ALL_ACCESS, &attr, &sec_size,
+                                  PAGE_READWRITE, SEC_COMMIT, 0 );
+    }
+    if (status && status != STATUS_OBJECT_NAME_EXISTS)
+    {
+        ERR( "[sec-test] pid=%04Ix create FAILED status=%lx (%s)\n", pid, status, debugstr_w(path) );
+        return;
+    }
+    mst = NtMapViewOfSection( handle, GetCurrentProcess(), &base, 0, 0, NULL, &view_size,
+                              ViewShare, 0, PAGE_READWRITE );
+    if (mst)
+    {
+        ERR( "[sec-test] pid=%04Ix map FAILED status=%lx (opened_existing=%d)\n",
+             pid, mst, status == STATUS_OBJECT_NAME_EXISTS );
+        NtClose( handle );
+        return;
+    }
+    if (status != STATUS_OBJECT_NAME_EXISTS)   /* we created it: write the pattern */
+    {
+        volatile ULONG64 *p = base;
+        p[0] = 0x4d59544849435345ull;  /* 'MADEIRASE' */
+        p[1] = pid;
+        ERR( "[sec-test] pid=%04Ix CREATED %s base=%p magic written (handle+view leaked on purpose)\n",
+             pid, debugstr_w(path), base );
+        return;   /* keep handle + view alive so the section persists */
+    }
+    else
+    {
+        const volatile ULONG64 *p = base;
+        ULONG64 m = p[0], creator = p[1];
+        ERR( "[sec-test] pid=%04Ix OPENED %s base=%p magic=%016I64x creator_pid=%04I64x -> %s\n",
+             pid, debugstr_w(path), base, m, creator,
+             m == 0x4d59544849435345ull ? "MATCH (sharing OK)" :
+             !m ? "ZEROS (sharing BROKEN - private view)" : "GARBAGE" );
+        NtUnmapViewOfSection( GetCurrentProcess(), base );
+        NtClose( handle );
+    }
+}
+#endif
+
 /******************************************************************
  *		loader_init
  *
@@ -4474,6 +5847,9 @@ void loader_init( CONTEXT *context, void **entry )
             InitializeListHead( &hash_table[i] );
 
         init_user_process_params();
+#ifdef __i386__
+        heap_init_madeira_policy();  /* environment ready, no guest threads yet */
+#endif
         load_global_options();
         version_init();
         open_known_dll_ntdir();
@@ -4482,13 +5858,76 @@ void loader_init( CONTEXT *context, void **entry )
         if (!default_load_path)
             get_dll_load_path( peb->ProcessParameters->ImagePathName.Buffer, NULL, dll_safe_mode, &default_load_path );
 
-        if (NtCurrentTeb()->WowTebOffset) init_wow64( context );
+        if (NtCurrentTeb()->WowTebOffset)
+        {
+            /* iOS-Madeira: init_wow64() never returns -- it tail-calls
+             * Wow64LdrpInitialize(), which runs the 32-bit process for the rest
+             * of this thread's life.  So for a WoW64 pseudo-process NOTHING
+             * below this point in loader_init() ever executes, including both
+             * locale_init() calls.  The NATIVE ntdll's `nls_info`
+             * (dlls/ntdll/locale.c:42) therefore keeps its static initialiser
+             * and UpperCaseTable/LowerCaseTable stay NULL, so any native call
+             * that reaches casemap() -- RtlUpcaseUnicodeString,
+             * RtlPrefixUnicodeString, upcase_unicode_to_utf8, ... -- reads
+             * through a NULL table.  Upstream never notices because on Windows
+             * nothing but wow64.dll/wow64win.dll runs 64-bit in a WoW64
+             * process; here the CPU backend (xtajit.dll) is a full C++ module
+             * that pulls in the native ucrtbase/kernel32/kernelbase, whose
+             * process-attach code does upcase string work.
+             *
+             * Each pseudo-process also gets a PRIVATE copy of ntdll's .data
+             * (build/ntdll-unix/virtual_ios.c, "[child-ntdll] copied ..."), so
+             * an initialised table can never be inherited from the parent
+             * either: every process must run locale_init() itself.
+             *
+             * Same reasoning (and same safety argument) as the arm64ec early
+             * call below: RtlQueryActivationContextApplicationSettings is the
+             * only actctx dependency and fails gracefully with no actctx.
+             *
+             * Only the native ARM64 ntdll hosts WoW64 on this port (the
+             * ARM64EC ntdll never runs with a WowTebOffset), and the 32-bit
+             * ntdll's init_wow64() (the #else one, ~200 lines above) returns
+             * normally, so its own locale_init() below still runs. */
+#ifdef __aarch64__
+            locale_init();
+            TRACE( "wow64: early locale_init done before Wow64LdrpInitialize\n" );
+#endif
+            init_wow64( context );  /* 64-bit: does not return */
+        }
 
         wm = build_main_module();
         ntdll_module = build_ntdll_module();
 #ifdef __arm64ec__
+        /* iOS-Madeira: pre-allocate the main EXE's TLS slot BEFORE
+         * load_arm64ec_module() so the main EXE claims slot 0 instead of
+         * xtajit64.dll. Compiler-emitted magic-static / __declspec(thread)
+         * code in main EXEs frequently hardcodes `TLS[0]`, assuming the
+         * normal Windows convention that the EXE always gets slot 0. With
+         * xtajit64 in slot 0, those reads see the wrong module's TLS data
+         * and treat magic-static state as already-initialized when it
+         * isn't, leaving zero-initialized registries that later get virt-
+         * called and crash. fixup_imports() guards against double-alloc
+         * via the TlsIndex == -1 marker. */
+        if (alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
+        ERR( "loader_init: pre-allocated main EXE TLS slot (TlsIndex=%ld)\n", wm->ldr.TlsIndex );
+        /* iOS-Madeira (FEX-2607 rebase): wire the NLS casemap BEFORE
+         * load_arm64ec_module(). The rebased xtajit64 arm64ec_process_init
+         * uppercases strings (RtlUpcaseUnicodeStringToCountedOemString ->
+         * upcase_unicode_to_utf8), which reads nls_info's upcase table set by
+         * locale_init(). Stock order runs locale_init() ~15 lines below (after
+         * kernel32 + actctx_init), so on a fresh x64-child EC ntdll the upcase
+         * hit a NULL table and livelocked in the SEGV handler before the app
+         * ever rendered. Calling it here first is safe: RtlQueryActivation-
+         * ContextApplicationSettings (the only actctx dependency) fails
+         * gracefully with no actctx, and the later locale_init() re-runs with
+         * actctx available so the activeCodePage manifest still applies. */
+        locale_init();
+        ERR( "loader_init: [iOS] early locale_init done (casemap wired before arm64ec module)\n" );
+        ERR( "loader_init: calling load_arm64ec_module\n" );
         load_arm64ec_module();
+        ERR( "loader_init: load_arm64ec_module returned, calling update_load_config\n" );
         update_load_config( wm->ldr.DllBase );
+        ERR( "loader_init: update_load_config done, proceeding to load kernel32\n" );
 #endif
         if (TRACE_ON(relay)) RELAY_SetupDLL( ntdll_module );
 
@@ -4521,10 +5960,24 @@ void loader_init( CONTEXT *context, void **entry )
     else
     {
 #ifdef _WIN64
-        if (NtCurrentTeb()->WowTebOffset && !((ULONG_PTR)*entry >> 32)) init_wow64( context );
+        if (NtCurrentTeb()->WowTebOffset) init_wow64( context );
 #endif
 #ifdef __arm64ec__
-        arm64ec_thread_init();
+        {
+            /* The emulator can fail to start a thread -- its address band is
+             * finite, and a title with enough threads exhausts it. This status
+             * used to be discarded, and the emulator then faulted its way to a
+             * stack overflow and died HOLDING loader_section, so the next
+             * module load blocked forever and the process sat inert with
+             * nothing logged. Release the lock and end only this thread. */
+            NTSTATUS ec_status = arm64ec_thread_init();
+            if (ec_status)
+            {
+                ERR( "arm64ec_thread_init failed %lx -- terminating this thread only\n", ec_status );
+                RtlLeaveCriticalSection( &loader_section );
+                for (;;) NtTerminateThread( GetCurrentThread(), ec_status );
+            }
+        }
 #endif
 
         if (NtCurrentTeb()->SkipThreadAttach)
@@ -4541,6 +5994,9 @@ void loader_init( CONTEXT *context, void **entry )
     if (!attach_done)  /* first time around */
     {
         attach_done = 1;
+#ifdef __arm64ec__
+        ios_sectest();  /* ml390 task #60 — named-section sharing self-test */
+#endif
         if ((status = alloc_thread_tls()) != STATUS_SUCCESS)
         {
             ERR( "TLS init  failed when loading %s, status %lx\n",
@@ -4928,6 +6384,35 @@ NTSTATUS WINAPI ApiSetQueryApiSetPresence( const UNICODE_STRING *name, BOOLEAN *
 /*********************************************************************
  *           ApiSetQueryApiSetPresenceEx   (NTDLL.@)
  */
+/* madeira-bcd (OpenSmash, memory-l1-1-7): match equal or older API-set revision */
+static BOOL apiset_name_matches( const WCHAR *schema, ULONG schema_bytes,
+                                 const WCHAR *req, ULONG req_len )
+{
+    ULONG schema_len = schema_bytes / sizeof(WCHAR);
+    ULONG schema_dash, req_dash, i;
+    ULONG schema_rev = 0, req_rev = 0;
+
+    if (schema_len == req_len && !wcsnicmp( schema, req, req_len )) return TRUE;
+    schema_dash = schema_len;
+    while (schema_dash > 0 && schema[schema_dash - 1] != '-') schema_dash--;
+    req_dash = req_len;
+    while (req_dash > 0 && req[req_dash - 1] != '-') req_dash--;
+    if (!schema_dash || schema_dash != req_dash) return FALSE;
+    if (schema_dash == schema_len || req_dash == req_len) return FALSE;
+    if (wcsnicmp( schema, req, schema_dash )) return FALSE;
+    for (i = schema_dash; i < schema_len; i++)
+    {
+        if (schema[i] < '0' || schema[i] > '9') return FALSE;
+        schema_rev = schema_rev * 10 + (schema[i] - '0');
+    }
+    for (i = req_dash; i < req_len; i++)
+    {
+        if (req[i] < '0' || req[i] > '9') return FALSE;
+        req_rev = req_rev * 10 + (req[i] - '0');
+    }
+    return req_rev <= schema_rev;
+}
+
 NTSTATUS WINAPI ApiSetQueryApiSetPresenceEx( const UNICODE_STRING *name, BOOLEAN *in_schema, BOOLEAN *present )
 {
     const API_SET_NAMESPACE *map = NtCurrentTeb()->Peb->ApiSetMap;
@@ -4947,9 +6432,8 @@ NTSTATUS WINAPI ApiSetQueryApiSetPresenceEx( const UNICODE_STRING *name, BOOLEAN
     }
     if (status) return status;
 
-    /* the name must match exactly */
-    *in_schema = (entry->NameLength == name->Length &&
-                  !wcsnicmp( (WCHAR *)((char *)map + entry->NameOffset), name->Buffer, len ));
+    *in_schema = apiset_name_matches( (WCHAR *)((char *)map + entry->NameOffset), entry->NameLength,
+                                      name->Buffer, len );
     *present = *in_schema && !get_apiset_target( map, entry, NULL, &str );
     return STATUS_SUCCESS;
 }

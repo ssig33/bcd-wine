@@ -32,6 +32,8 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(combase);
+/* Modified by BCD 2026-12-16. Local user fallback for Wine 12. */
+#include "bcd_winrt_user.h"
 
 struct activatable_class_data
 {
@@ -164,6 +166,8 @@ HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID 
         return hr;
 
     hr = get_library_for_classid(WindowsGetStringRawBuffer(classid, NULL), &library);
+    if (hr == REGDB_E_CLASSNOTREG && bcd_user_class(classid))
+        return bcd_user_factory(iid, class_factory);
     if (FAILED(hr))
     {
         ERR("Failed to find library for %s\n", debugstr_hstring(classid));

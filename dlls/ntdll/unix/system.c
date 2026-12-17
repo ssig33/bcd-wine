@@ -24,7 +24,6 @@
 
 #include "config.h"
 
-#include <assert.h>
 #include <fcntl.h>
 #include <string.h>
 #include <stdarg.h>
@@ -37,9 +36,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <dirent.h>
-#ifdef HAVE_ASM_HWCAP_H
-# include <asm/hwcap.h>
-#endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
 #endif
@@ -65,6 +61,7 @@
 # include <CoreFoundation/CoreFoundation.h>
 # include <IOKit/IOKitLib.h>
 # include <IOKit/ps/IOPSKeys.h>
+# include <TargetConditionals.h>
 # include <IOKit/ps/IOPowerSources.h>
 # include <mach/mach.h>
 # include <mach/machine.h>
@@ -77,63 +74,12 @@
 # include <hwloc.h>
 #endif
 
-#ifdef __linux__
-# define AT_HWCAP2          26
-#endif
-
-#if defined(__aarch64__) && defined(AT_HWCAP)
-# define HWCAP_AES          (1 << 3)
-# define HWCAP_CRC32        (1 << 7)
-# define HWCAP_ATOMICS      (1 << 8)
-# define HWCAP_FPHP         (1 << 9)
-# define HWCAP_CPUID        (1 << 11)
-# define HWCAP_JSCVT        (1 << 13)
-# define HWCAP_LRCPC        (1 << 15)
-# define HWCAP_SHA3         (1 << 17)
-# define HWCAP_ASIMDDP      (1 << 20)
-# define HWCAP_SHA512       (1 << 21)
-# define HWCAP_SVE          (1 << 22)
-# define HWCAP_USCAT        (1 << 25)
-# define HWCAP_SME2P2       (1UL << 42)
-# define HWCAP_SME_SBITPERM (1UL << 43)
-# define HWCAP_SME_AES      (1UL << 44)
-# define HWCAP2_SVE2        (1 << 1)
-# define HWCAP2_SVEAES      (1 << 2)
-# define HWCAP2_SVEPMULL    (1 << 3)
-# define HWCAP2_SVEBITPERM  (1 << 4)
-# define HWCAP2_SVESHA3     (1 << 5)
-# define HWCAP2_SVESM4      (1 << 6)
-# define HWCAP2_SVEI8MM     (1 << 9)
-# define HWCAP2_SVEF32MM    (1 << 10)
-# define HWCAP2_SVEF64MM    (1 << 11)
-# define HWCAP2_SVEBF16     (1 << 12)
-# define HWCAP2_I8MM        (1 << 13)
-# define HWCAP2_BF16        (1 << 14)
-# define HWCAP2_SME         (1 << 23)
-# define HWCAP2_SME_I16I64  (1 << 24)
-# define HWCAP2_SME_F64F64  (1 << 25)
-# define HWCAP2_SME_FA64    (1 << 30)
-# define HWCAP2_EBF16       (1UL << 32)
-# define HWCAP2_SVE_EBF16   (1UL << 33)
-# define HWCAP2_SVE2P1      (1UL << 36)
-# define HWCAP2_SME2        (1UL << 37)
-# define HWCAP2_SME2P1      (1UL << 38)
-# define HWCAP2_SME_F16F16  (1UL << 42)
-# define HWCAP2_SME_B16B16  (1UL << 41)
-# define HWCAP2_SVE_B16B16  (1UL << 45)
-# define HWCAP2_SME_LUTV2   (1UL << 57)
-# define HWCAP2_SME_F8F16   (1UL << 58)
-# define HWCAP2_SME_F8F32   (1UL << 59)
-# define HWCAP2_SME_SF8FMA  (1UL << 60)
-# define HWCAP2_SME_SF8DP4  (1UL << 61)
-# define HWCAP2_SME_SF8DP2  (1UL << 62)
-#endif
-
 #include "ntstatus.h"
 #include "windef.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
 #include "wine/asm.h"
+#include "../../../../build/madeira_cfg.h"   /* ml1122 */
 #include "unix_private.h"
 #include "wine/debug.h"
 
@@ -304,8 +250,6 @@ enum smbios_type
 #define FIRM 0x4649524D
 #define RSMB 0x52534D42
 
-ULONG cpu_count = 1;
-
 static char cpu_name[49];
 static char cpu_vendor[13];
 static USHORT cpu_level, cpu_revision;
@@ -317,7 +261,6 @@ static SYSTEM_LOGICAL_PROCESSOR_INFORMATION *logical_proc_info;
 static unsigned int logical_proc_info_len, logical_proc_info_alloc_len;
 static SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *logical_proc_info_ex;
 static unsigned int logical_proc_info_ex_size, logical_proc_info_ex_alloc_size;
-static SYSTEM_NUMA_INFORMATION numa_info;
 static ULONG_PTR system_cpu_mask;
 
 static pthread_mutex_t timezone_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -582,7 +525,7 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_AVX512F_INSTRUCTIONS_AVAILABLE] = !!(regs[1] & (1 << 16));
         features[PF_RDPID_INSTRUCTION_AVAILABLE]    = !!(regs[2] & (1 << 22));
         features[PF_MOVDIR64B_INSTRUCTION_AVAILABLE]= !!(regs[2] & (1 << 28));
-#if defined(__linux__)
+#if defined(__linux__) && defined(AT_HWCAP2)
         features[PF_RDWRFSGSBASE_AVAILABLE] &= !!(getauxval( AT_HWCAP2 ) & 2);
 #endif
     }
@@ -604,67 +547,18 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
 
 #elif defined(__arm__) || defined(__aarch64__)
 
-#if defined(AT_HWCAP)
-static BOOLEAN has_capability( int hwcap, unsigned long hwcap_bit )
+static int has_feature( const char *line, const char *feat )
 {
-    unsigned long type;
-    switch (hwcap)
+    size_t len = strlen(feat);
+
+    while (*line)
     {
-    case 1: type = AT_HWCAP;  break;
-    case 2: type = AT_HWCAP2; break;
-    default: return FALSE;
+        while (*line == ' ' || *line == '\t') line++;
+        if (!strncmp( line, feat, len ) && (!line[len] || isspace(line[len]))) return 1;
+        while (*line && *line != ' ' && *line != '\t') line++;
     }
-    return !!(getauxval( type ) & hwcap_bit);
+    return 0;
 }
-
-#define HAS_FEATURE(hwcap, hwcap_bit, ...) has_capability( hwcap, hwcap_bit )
-#elif defined(__APPLE__)
-static BOOLEAN has_feature( const char *feature )
-{
-    char buf[200];
-    int val;
-    size_t size = sizeof(val);
-
-    snprintf( buf, sizeof(buf), "hw.optional.arm.%s", feature );
-    if (!sysctlbyname( buf, &val, &size, NULL, 0 ))
-        return !!val;
-    return FALSE;
-}
-
-static BOOLEAN has_features( int dummy, ... )
-{
-    BOOLEAN ret = TRUE;
-    const char *feature;
-    va_list args;
-
-    va_start( args, dummy );
-
-    while ((feature = va_arg( args, const char * )))
-    {
-        if (has_feature( feature ))
-            continue;
-
-        ret = FALSE;
-        break;
-    }
-
-    va_end( args );
-    return ret;
-}
-#define HAS_FEATURE(hwcap, hwcap_bit, ...) has_features( 0, __VA_ARGS__, NULL )
-#else
-#define HAS_FEATURE(hwcap, hwcap_bit, ...) 0
-#endif
-
-#ifdef __aarch64__
-static void set_feature_bitmap( ULONG flag, BOOLEAN enabled )
-{
-    assert( flag >= PROCESSOR_FEATURE_MAX );
-    if (!enabled) return;
-    flag -= PROCESSOR_FEATURE_MAX;
-    cpu_features_bitmap[flag / 64] |= 1ull << (flag % 64);
-}
-#endif
 
 static void init_cpu_model(void)
 {
@@ -691,16 +585,49 @@ static void init_cpu_model(void)
             else if (!strcmp( line, "CPU part" )) part = strtoul( value, NULL, 0);
             else if (!strcmp( line, "CPU variant" )) variant = strtoul( value, NULL, 0);
             else if (!strcmp( line, "CPU revision" )) revision = strtoul( value, NULL, 0);
+            else if (!strcmp( line, "Features" ))
+            {
+                static const struct { ULONG flag; const char *name; } features[] =
+                {
+                    { PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE, "sha3" },
+                    { PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE, "sha512" },
+                    { PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE, "i8mm" },
+                    { PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE, "fphp" },
+                    { PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE, "bf16" },
+                    { PF_ARM_V86_EBF16_INSTRUCTIONS_AVAILABLE, "ebf16" },
+                    { PF_ARM_SME_INSTRUCTIONS_AVAILABLE, "sme" },
+                    { PF_ARM_SME2_INSTRUCTIONS_AVAILABLE, "sme2" },
+                    { PF_ARM_SME2_1_INSTRUCTIONS_AVAILABLE, "sme2p1" },
+                    { PF_ARM_SME2_2_INSTRUCTIONS_AVAILABLE, "sme2p2" },
+                    { PF_ARM_SME_AES_INSTRUCTIONS_AVAILABLE, "smeaes" },
+                    { PF_ARM_SME_SBITPERM_INSTRUCTIONS_AVAILABLE, "smesbitperm" },
+                    /* The PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE and
+                     * PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE flags aren't exposed by
+                     * the Linux kernel, see
+                     * https://lists.infradead.org/pipermail/linux-arm-kernel/2025-January/991187.html */
+                    { PF_ARM_SME_SF8DP2_INSTRUCTIONS_AVAILABLE, "smesf8dp2" },
+                    { PF_ARM_SME_SF8DP4_INSTRUCTIONS_AVAILABLE, "smesf8dp4" },
+                    { PF_ARM_SME_SF8FMA_INSTRUCTIONS_AVAILABLE, "smesf8fma" },
+                    { PF_ARM_SME_F8F32_INSTRUCTIONS_AVAILABLE, "smef8f32" },
+                    { PF_ARM_SME_F8F16_INSTRUCTIONS_AVAILABLE, "smef8f16" },
+                    { PF_ARM_SME_F16F16_INSTRUCTIONS_AVAILABLE, "smef16f16" },
+                    { PF_ARM_SME_B16B16_INSTRUCTIONS_AVAILABLE, "smeb16b16" },
+                    { PF_ARM_SME_F64F64_INSTRUCTIONS_AVAILABLE, "smef64f64" },
+                    { PF_ARM_SME_I16I64_INSTRUCTIONS_AVAILABLE, "smei16i64" },
+                    { PF_ARM_SME_LUTv2_INSTRUCTIONS_AVAILABLE, "smelutv2" },
+                    { PF_ARM_SME_FA64_INSTRUCTIONS_AVAILABLE, "smefa64" },
+                };
+
+                for (unsigned int i = 0; i < ARRAY_SIZE(features); i++)
+                {
+                    ULONG flag = features[i].flag - PROCESSOR_FEATURE_MAX;
+                    if (!has_feature( value, features[i].name )) continue;
+                    cpu_features_bitmap[flag / 64] |= 1ull << (flag % 64);
+                }
+            }
         }
         fclose( f );
     }
-#elif defined(__APPLE__)
-    size_t size = sizeof(cpu_name);
-
-    if (sysctlbyname( "machdep.cpu.brand_string", cpu_name, &size, NULL, 0 ))
-        cpu_name[sizeof(cpu_name) - 1] = '\0';
-
-    implementer = 0x61;
 #endif
     cpu_level = part;
     cpu_revision = (variant << 8) | revision;
@@ -716,42 +643,9 @@ static void init_cpu_model(void)
     case 0x51: strcpy( cpu_vendor, "Qualcomm" ); break;
     case 0x53: strcpy( cpu_vendor, "Samsung" ); break;
     case 0x56: strcpy( cpu_vendor, "Marvell" ); break;
-    case 0x61: strcpy( cpu_vendor, "Apple" ); break;
     case 0x66: strcpy( cpu_vendor, "Faraday" ); break;
     case 0x69: strcpy( cpu_vendor, "Intel" ); break;
     }
-
-#ifdef __aarch64__
-    set_feature_bitmap( PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE,      HAS_FEATURE( 1, HWCAP_SHA3, "FEAT_SHA3" ) );
-    set_feature_bitmap( PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 1, HWCAP_SHA512, "FEAT_SHA512" ) );
-    set_feature_bitmap( PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_I8MM, "FEAT_I8MM" ) );
-    set_feature_bitmap( PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 1, HWCAP_FPHP, "FEAT_FP16" ) );
-    set_feature_bitmap( PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_BF16, "FEAT_BF16" ) );
-    set_feature_bitmap( PF_ARM_V86_EBF16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_EBF16, "FEAT_EBF16" ) );
-    set_feature_bitmap( PF_ARM_SME_INSTRUCTIONS_AVAILABLE,       HAS_FEATURE( 2, HWCAP2_SME, "FEAT_SME" ) );
-    set_feature_bitmap( PF_ARM_SME2_INSTRUCTIONS_AVAILABLE,      HAS_FEATURE( 2, HWCAP2_SME2, "FEAT_SME2" ) );
-    set_feature_bitmap( PF_ARM_SME2_1_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 2, HWCAP2_SME2P1, "FEAT_SME2p1" ) );
-    set_feature_bitmap( PF_ARM_SME2_2_INSTRUCTIONS_AVAILABLE,    HAS_FEATURE( 1, HWCAP_SME2P2, "FEAT_SME2p2" ) );
-    set_feature_bitmap( PF_ARM_SME_AES_INSTRUCTIONS_AVAILABLE,   HAS_FEATURE( 1, HWCAP_SME_AES, "FEAT_SSVE_AES" ) );
-    set_feature_bitmap( PF_ARM_SME_SBITPERM_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 1, HWCAP_SME_SBITPERM, "FEAT_SSVE_BitPerm" ) );
-    /* The PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE and
-     * PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE flags aren't exposed by
-     * the Linux kernel, see
-     * https://lists.infradead.org/pipermail/linux-arm-kernel/2025-January/991187.html */
-    set_feature_bitmap( PF_ARM_SME_SF8MM4_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 0, 0, "FEAT_SSVE_F8F16MM" ) );
-    set_feature_bitmap( PF_ARM_SME_SF8MM8_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 0, 0, "FEAT_SSVE_F8F32MM" ) );
-    set_feature_bitmap( PF_ARM_SME_SF8DP2_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8DP2, "FEAT_SSVE_FP8DOT2" ) );
-    set_feature_bitmap( PF_ARM_SME_SF8DP4_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8DP4, "FEAT_SSVE_FP8DOT4" ) );
-    set_feature_bitmap( PF_ARM_SME_SF8FMA_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_SF8FMA, "FEAT_SSVE_FP8FMA" ) );
-    set_feature_bitmap( PF_ARM_SME_F8F32_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_F8F32, "FEAT_SME_F8F32" ) );
-    set_feature_bitmap( PF_ARM_SME_F8F16_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_F8F16, "FEAT_SME_F8F16" ) );
-    set_feature_bitmap( PF_ARM_SME_F16F16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_F16F16, "FEAT_SME_F16F16" ) );
-    set_feature_bitmap( PF_ARM_SME_B16B16_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_B16B16, "FEAT_SME_B16B16" ) );
-    set_feature_bitmap( PF_ARM_SME_F64F64_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_F64F64, "FEAT_SME_F64F64" ) );
-    set_feature_bitmap( PF_ARM_SME_I16I64_INSTRUCTIONS_AVAILABLE, HAS_FEATURE( 2, HWCAP2_SME_I16I64, "FEAT_SME_I16I64" ) );
-    set_feature_bitmap( PF_ARM_SME_LUTv2_INSTRUCTIONS_AVAILABLE,  HAS_FEATURE( 2, HWCAP2_SME_LUTV2, "FEAT_SME_LUTv2" ) );
-    set_feature_bitmap( PF_ARM_SME_FA64_INSTRUCTIONS_AVAILABLE,   HAS_FEATURE( 2, HWCAP2_SME_FA64, "FEAT_SME_FA64" ) );
-#endif
 }
 
 static ULONGLONG get_cpu_features(void)
@@ -761,84 +655,86 @@ static ULONGLONG get_cpu_features(void)
 
 void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
 {
-    BOOLEAN *features = data->ProcessorFeatures, have_x86 = FALSE;
+    BOOLEAN *features = data->ProcessorFeatures;
+
+#ifdef linux
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f)
+    {
+        char *s, *value, line[512];
+        while (fgets( line, sizeof(line), f ))
+        {
+            /* NOTE: the ':' is the only character we can rely on */
+            if (!(value = strchr(line,':'))) continue;
+            /* terminate the valuename */
+            s = value - 1;
+            while ((s >= line) && (*s == ' ' || *s == '\t')) s--;
+            s[1] = 0;
+            value++;
+            if ((s = strchr( value, '\n' ))) *s = 0;
+            if (strcmp( line, "Features" )) continue;
+            features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = has_feature( value, "vfpv3" );
+            features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = has_feature( value, "neon" );
+            features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = has_feature( value, "idivt" );
+            if (native_machine == IMAGE_FILE_MACHINE_ARMNT) break;
+            features[PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "crc32" );
+            features[PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "aes" );
+            features[PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE]   = has_feature( value, "atomics" );
+            features[PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE]       = has_feature( value, "asimddp" );
+            features[PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "jscvt" );
+            features[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "lrcpc" );
+            features[PF_ARM_SVE_INSTRUCTIONS_AVAILABLE]          = has_feature( value, "sve" );
+            features[PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE]         = has_feature( value, "sve2" );
+            features[PF_ARM_SVE2_1_INSTRUCTIONS_AVAILABLE]       = has_feature( value, "sve2p1" );
+            features[PF_ARM_SVE_AES_INSTRUCTIONS_AVAILABLE]      = has_feature( value, "sveaes" );
+            features[PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE] = has_feature( value, "svepmull" );
+            features[PF_ARM_SVE_BITPERM_INSTRUCTIONS_AVAILABLE]  = has_feature( value, "svebitperm" );
+            features[PF_ARM_SVE_BF16_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svebf16" );
+            features[PF_ARM_SVE_EBF16_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "sveebf16" );
+            features[PF_ARM_SVE_B16B16_INSTRUCTIONS_AVAILABLE]   = has_feature( value, "sveb16b16" );
+            features[PF_ARM_SVE_SHA3_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svesha3" );
+            features[PF_ARM_SVE_SM4_INSTRUCTIONS_AVAILABLE]      = has_feature( value, "svesm4" );
+            features[PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE]     = has_feature( value, "svei8mm" );
+            features[PF_ARM_SVE_F32MM_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "svef32mm" );
+            features[PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE]    = has_feature( value, "svef64mm" );
+            features[PF_ARM_LSE2_AVAILABLE]                      = has_feature( value, "uscat" );
+            break;
+        }
+        fclose( f );
+    }
+#endif
 
     features[PF_FASTFAIL_AVAILABLE]      = TRUE;
     features[PF_COMPARE_EXCHANGE_DOUBLE] = TRUE;
 
-#ifdef __arm__
-    features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = HAS_FEATURE( 1, HWCAP_VFPv3 );
-    features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = HAS_FEATURE( 1, HWCAP_NEON );
-    features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = HAS_FEATURE( 1, HWCAP_IDIVT );
-#else
-    features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]          = TRUE;
-    features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]         = TRUE;
-    features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE]        = TRUE;
-    features[PF_ARM_64BIT_LOADSTORE_ATOMIC]              = TRUE;
-    features[PF_ARM_FMAC_INSTRUCTIONS_AVAILABLE]         = TRUE;
-    features[PF_ARM_V8_INSTRUCTIONS_AVAILABLE]           = TRUE;
-    features[PF_NX_ENABLED]                              = TRUE;
-    features[PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_AES, "FEAT_AES" );
-    features[PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 1, HWCAP_CRC32, "FEAT_CRC32" );
-    features[PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE]   = HAS_FEATURE( 1, HWCAP_ATOMICS, "FEAT_LSE" );
-    features[PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE]       = HAS_FEATURE( 1, HWCAP_ASIMDDP, "FEAT_DotProd" );
-    features[PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_JSCVT, "FEAT_JSCVT" );
-    features[PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 1, HWCAP_LRCPC, "FEAT_LRCPC" );
-    features[PF_ARM_SVE_INSTRUCTIONS_AVAILABLE]          = HAS_FEATURE( 1, HWCAP_SVE, "FEAT_SVE" );
-    features[PF_ARM_SVE2_INSTRUCTIONS_AVAILABLE]         = HAS_FEATURE( 2, HWCAP2_SVE2, "FEAT_SVE2" );
-    features[PF_ARM_SVE2_1_INSTRUCTIONS_AVAILABLE]       = HAS_FEATURE( 2, HWCAP2_SVE2P1, "FEAT_SVE2p1" );
-    features[PF_ARM_SVE_AES_INSTRUCTIONS_AVAILABLE]      = HAS_FEATURE( 2, HWCAP2_SVEAES, "FEAT_SVE_AES" );
-    features[PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE] = HAS_FEATURE( 2, HWCAP2_SVEPMULL, "FEAT_SVE_PMULL128" );
-    features[PF_ARM_SVE_BITPERM_INSTRUCTIONS_AVAILABLE]  = HAS_FEATURE( 2, HWCAP2_SVEBITPERM, "FEAT_SVE_BitPerm" );
-    features[PF_ARM_SVE_BF16_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVEBF16, "FEAT_SVE", "FEAT_BF16" );
-    features[PF_ARM_SVE_EBF16_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVE_EBF16, "FEAT_SVE", "FEAT_EBF16" );
-    features[PF_ARM_SVE_B16B16_INSTRUCTIONS_AVAILABLE]   = HAS_FEATURE( 2, HWCAP2_SVE_B16B16, "FEAT_SVE_B16B16" );
-    features[PF_ARM_SVE_SHA3_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVESHA3, "FEAT_SVE_SHA3" );
-    features[PF_ARM_SVE_SM4_INSTRUCTIONS_AVAILABLE]      = HAS_FEATURE( 2, HWCAP2_SVESM4, "FEAT_SVE_SM4" );
-    features[PF_ARM_SVE_I8MM_INSTRUCTIONS_AVAILABLE]     = HAS_FEATURE( 2, HWCAP2_SVEI8MM, "FEAT_SVE", "FEAT_I8MM" );
-    features[PF_ARM_SVE_F32MM_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVEF32MM, "FEAT_F32MM" );
-    features[PF_ARM_SVE_F64MM_INSTRUCTIONS_AVAILABLE]    = HAS_FEATURE( 2, HWCAP2_SVEF64MM, "FEAT_F64MM" );
-    features[PF_ARM_LSE2_AVAILABLE]                      = HAS_FEATURE( 1, HWCAP_USCAT, "FEAT_LSE2" );
+    if (native_machine == IMAGE_FILE_MACHINE_ARMNT) return;
+
+    features[PF_ARM_V8_INSTRUCTIONS_AVAILABLE] = TRUE;
+    features[PF_NX_ENABLED]                    = TRUE;
 
     /* add features for other architectures supported by wow64 */
     for (unsigned int i = 0; i < supported_machines_count; i++)
     {
         switch (supported_machines[i])
         {
+        case IMAGE_FILE_MACHINE_ARMNT:
+            features[PF_ARM_VFP_32_REGISTERS_AVAILABLE]   = TRUE;
+            features[PF_ARM_NEON_INSTRUCTIONS_AVAILABLE]  = TRUE;
+            features[PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE] = TRUE;
+            break;
         case IMAGE_FILE_MACHINE_I386:
-        case IMAGE_FILE_MACHINE_AMD64:
-            have_x86 = TRUE;
+            features[PF_MMX_INSTRUCTIONS_AVAILABLE]    = TRUE;
+            features[PF_XMMI_INSTRUCTIONS_AVAILABLE]   = TRUE;
+            features[PF_RDTSC_INSTRUCTION_AVAILABLE]   = TRUE;
+            features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
+            features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
+            features[PF_COMPARE_EXCHANGE128]           = TRUE;
+            features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
+            features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
+            features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
+            features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
             break;
         }
-    }
-#endif
-
-    if (have_x86)
-    {
-        XSTATE_CONFIGURATION *xstate_config = &data->XState;
-
-        features[PF_MMX_INSTRUCTIONS_AVAILABLE]    = TRUE;
-        features[PF_XMMI_INSTRUCTIONS_AVAILABLE]   = TRUE;
-        features[PF_RDTSC_INSTRUCTION_AVAILABLE]   = TRUE;
-        features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
-        features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
-        features[PF_COMPARE_EXCHANGE128]           = TRUE;
-        features[PF_XSAVE_ENABLED]                 = TRUE;
-        features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
-        features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
-        features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
-        features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
-        features[PF_AVX_INSTRUCTIONS_AVAILABLE]    = TRUE;
-        features[PF_AVX2_INSTRUCTIONS_AVAILABLE]   = TRUE;
-
-        xstate_config->EnabledFeatures = xstate_config->EnabledVolatileFeatures = XSTATE_MASK_LEGACY | XSTATE_MASK_AVX;
-        xstate_config->Features[XSTATE_LEGACY_FLOATING_POINT].Offset = 0;
-        xstate_config->Features[XSTATE_LEGACY_FLOATING_POINT].Size   = 10 * sizeof(M128A);
-        xstate_config->Features[XSTATE_LEGACY_SSE].Offset = 10 * sizeof(M128A);
-        xstate_config->Features[XSTATE_LEGACY_SSE].Size   = 16 * sizeof(M128A);
-        xstate_config->Features[XSTATE_AVX].Offset = sizeof(XSAVE_AREA);
-        xstate_config->Features[XSTATE_AVX].Size   = sizeof(YMMCONTEXT);
-        xstate_config->Size = xstate_config->AllFeatureSize = sizeof(XSAVE_FORMAT) + sizeof(XSTATE);
     }
 }
 
@@ -1210,7 +1106,7 @@ static NTSTATUS create_logical_proc_info(void)
             unsigned int phys_core = 0;
             ULONG_PTR thread_mask = 0;
 
-            if (i >= 8 * sizeof(ULONG_PTR)) break;
+            if (i > 8 * sizeof(ULONG_PTR)) break;
 
             snprintf(name, sizeof(name), core_info, i, "physical_package_id");
             f = fopen(name, "r");
@@ -1379,7 +1275,7 @@ static NTSTATUS create_logical_proc_info(void)
     size_t size;
     unsigned int p, i, j, k;
 
-    lcpu_no = cpu_count;
+    lcpu_no = peb->NumberOfProcessors;
 
     size = sizeof(pkgs_no);
     if (sysctlbyname("hw.packages", &pkgs_no, &size, NULL, 0))
@@ -1539,7 +1435,7 @@ static NTSTATUS add_hwloc_numa_nodes(hwloc_topology_t topology)
 
     for (obj = hwloc_get_obj_by_type(topology, HWLOC_OBJ_NUMANODE, 0); obj != NULL; obj = obj->next_cousin)
     {
-        if (!logical_proc_info_add_numa_node(hwloc_bitmap_to_ulong(obj->cpuset), obj->logical_index))
+        if (!logical_proc_info_add_numa_node(obj->logical_index, hwloc_bitmap_to_ulong(obj->cpuset)))
             return STATUS_NO_MEMORY;
     }
     return STATUS_SUCCESS;
@@ -1674,8 +1570,6 @@ static pthread_once_t logical_proc_init_once = PTHREAD_ONCE_INIT;
 
 static void init_logical_proc_info(void)
 {
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *p;
-    unsigned numa_node_count = 0;
     NTSTATUS status;
 
     if ((status = create_logical_proc_info()))
@@ -1697,27 +1591,6 @@ static void init_logical_proc_info(void)
         logical_proc_info_ex_alloc_size = logical_proc_info_ex_size;
     }
     init_tsc_frequency();
-
-    if (logical_proc_info_ex)
-    {
-        p = logical_proc_info_ex;
-        while ((char *)p - (char *)logical_proc_info_ex < logical_proc_info_ex_size)
-        {
-            if (p->Relationship == RelationNumaNode || p->Relationship == RelationNumaNodeEx)
-            {
-                numa_info.ActiveProcessorsGroupAffinity[p->NumaNode.NodeNumber] = p->NumaNode.GroupMask;
-                ++numa_node_count;
-            }
-            p = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((char *)p + p->Size);
-        }
-    }
-    if (!numa_node_count)
-    {
-        numa_node_count = 1;
-        numa_info.ActiveProcessorsGroupAffinity[0].Group = 0;
-        numa_info.ActiveProcessorsGroupAffinity[0].Mask = system_cpu_mask;
-    }
-    numa_info.HighestNodeNumber = numa_node_count - 1;
 }
 
 static void read_dev_urandom( void *buf, ULONG len )
@@ -1725,18 +1598,38 @@ static void read_dev_urandom( void *buf, ULONG len )
     int fd = open( "/dev/urandom", O_RDONLY );
     if (fd != -1)
     {
+        char chunk[256];
         int ret;
+
         do
         {
             ret = read( fd, buf, len );
         }
         while (ret == -1 && errno == EINTR);
+        /* BCD: only where that read failed because the kernel cannot write the buffer (anonymous RWX memory on iOS,
+         * see do_getsockopt in socket.c): read into a local chunk and copy it, so the buffer is filled instead of
+         * silently left as it was. Every other read is the one above, as it always was. */
+        if (ret == -1 && errno == EFAULT)
+        {
+            while (len)
+            {
+                do
+                {
+                    ret = read( fd, chunk, min( len, sizeof(chunk) ) );
+                }
+                while (ret == -1 && errno == EINTR);
+                if (ret <= 0) break;
+                memcpy( buf, chunk, ret );
+                buf = (char *)buf + ret;
+                len -= ret;
+            }
+        }
         close( fd );
     }
     else WARN( "can't open /dev/urandom\n" );
 }
 
-void get_random( void *buf, ULONG len )
+static void get_random( void *buf, ULONG len )
 {
 #ifdef HAVE_GETRANDOM
     int ret;
@@ -1763,18 +1656,41 @@ void init_cpu_info(void)
 
 #ifdef _SC_NPROCESSORS_ONLN
     num = sysconf(_SC_NPROCESSORS_ONLN);
-    if (num >= 1) cpu_count = num;
-    else WARN("Failed to detect the number of processors.\n");
+    if (num < 1)
+    {
+        num = 1;
+        WARN("Failed to detect the number of processors.\n");
+    }
 #elif defined(CTL_HW) && defined(HW_NCPU)
     int mib[2];
     size_t len = sizeof(num);
     mib[0] = CTL_HW;
     mib[1] = HW_NCPU;
-    if (!sysctl(mib, 2, &num, &len, NULL, 0)) cpu_count = num;
-    else WARN("Failed to detect the number of processors.\n");
+    if (sysctl(mib, 2, &num, &len, NULL, 0) != 0)
+    {
+        num = 1;
+        WARN("Failed to detect the number of processors.\n");
+    }
 #else
+    num = 1;
     FIXME("Detecting the number of processors is not supported.\n");
 #endif
+#ifdef __APPLE__
+    {   /* ml1122: madeira.cfg cpu-count = N reports N processors to Windows code
+         * (experiment: RDR2 sizes its job system from it; iPhone = 2 P + 4 E cores). */
+        long long want = madeira_cfg_int( "cpu-count", 0 );
+        /* MADEIRA_CPU_COUNT, a per-launch setting the app exports for one
+         * program, wins over the global key; unset = the key's behaviour. */
+        const char *per_game = getenv( "MADEIRA_CPU_COUNT" );
+        if (per_game && per_game[0] && atoll( per_game ) > 0) want = atoll( per_game );
+        if (want > 0 && want < 64)
+        {
+            fprintf( stderr, "[madeira] ml1122 cpu-count override: reporting %lld processors (host %ld)\n", want, num );
+            num = (long)want;
+        }
+    }
+#endif
+    peb->NumberOfProcessors = num;
     init_cpu_model();
     get_random( &process_cookie, sizeof(process_cookie) );
 }
@@ -1785,7 +1701,7 @@ static SYSTEM_CPU_INFORMATION get_cpuinfo(void)
     {
         .ProcessorLevel        = cpu_level,
         .ProcessorRevision     = cpu_revision,
-        .MaximumProcessors     = cpu_count,
+        .MaximumProcessors     = peb->NumberOfProcessors,
         .ProcessorFeatureBits  = get_cpu_features(),
 #ifdef __arm__
         .ProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM,
@@ -1809,10 +1725,12 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
     const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *proc_info;
     const DWORD cpu_info_size = logical_proc_info_ex_size;
     BYTE core_index, cache_index, max_cache_level;
-    unsigned int i, j;
+    unsigned int i, j, count;
     ULONG64 cpu_mask;
 
     if (!logical_proc_info_ex) return STATUS_NOT_IMPLEMENTED;
+
+    count = peb->NumberOfProcessors;
 
     max_cache_level = 0;
     proc_info = logical_proc_info_ex;
@@ -1826,12 +1744,12 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((BYTE *)proc_info + proc_info->Size);
     }
 
-    memset(info, 0, cpu_count * sizeof(*info));
+    memset(info, 0, count * sizeof(*info));
 
     core_index = 0;
     cache_index = 0;
     proc_info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)logical_proc_info_ex;
-    for (i = 0; i < cpu_count; ++i)
+    for (i = 0; i < count; ++i)
     {
         info[i].Size = sizeof(*info);
         info[i].Type = CpuSetInformation;
@@ -1849,7 +1767,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
                 continue;
             }
             cpu_mask = proc_info->Processor.GroupMask[0].Mask;
-            for (j = 0; j < cpu_count; ++j)
+            for (j = 0; j < count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                 {
                     info[j].CpuSet.CoreIndex = core_index;
@@ -1862,7 +1780,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
             if (proc_info->Cache.Level == max_cache_level)
             {
                 cpu_mask = proc_info->Cache.GroupMask.Mask;
-                for (j = 0; j < cpu_count; ++j)
+                for (j = 0; j < count; ++j)
                     if (((ULONG64)1 << j) & cpu_mask)
                         info[j].CpuSet.LastLevelCacheIndex = cache_index;
             }
@@ -1871,7 +1789,7 @@ static NTSTATUS create_cpuset_info(SYSTEM_CPU_SET_INFORMATION *info)
         else if (proc_info->Relationship == RelationNumaNode)
         {
             cpu_mask = proc_info->NumaNode.GroupMask.Mask;
-            for (j = 0; j < cpu_count; ++j)
+            for (j = 0; j < count; ++j)
                 if (((ULONG64)1 << j) & cpu_mask)
                     info[j].CpuSet.NumaNodeIndex = proc_info->NumaNode.NodeNumber;
         }
@@ -2064,6 +1982,8 @@ static WORD append_smbios_boot_info( struct smbios_buffer *buf )
 
 #ifdef __aarch64__
 #ifdef linux
+
+#include <asm/hwcap.h>
 
 static DWORD get_core_id_regs_arm64( struct smbios_wine_id_reg_value_arm64 *regs,
                                      WORD logical_thread_id )
@@ -2418,7 +2338,8 @@ static void cf_to_string( CFTypeRef type_ref, char *buffer, size_t buffer_size )
 
     if (CFGetTypeID(type_ref) == CFDataGetTypeID())
     {
-        size_t length = MIN(CFDataGetLength(type_ref), buffer_size);
+        /* Playport 0041, adapted for BCD on 2026-12-02: leave room for NUL. */
+        size_t length = MIN(CFDataGetLength(type_ref), buffer_size - 1);
         CFDataGetBytes(type_ref, CFRangeMake(0, length), (UInt8*)buffer);
         buffer[length] = 0;
     }
@@ -2734,6 +2655,15 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
     /* Titan Quest refuses to run if TotalPageFile <= TotalPhys */
     if (!totalswap) totalswap = page_size;
 
+#ifdef __APPLE__
+    {
+        /* madeira-bcd: avail-phys (tools/patch-wine-avail-phys.py): with madeira.cfg
+         * avail-phys = 1, what remains before this app's memory limit when that
+         * is less than the phone's free memory (virtual_ios.c). */
+        extern unsigned long long ios_avail_phys( unsigned long long host_free );
+        freeram = ios_avail_phys( freeram );
+    }
+#endif
     info->AvailablePages      = freeram / page_size;
     info->TotalCommittedPages = (totalram + totalswap - freeram - freeswap) / page_size;
     info->TotalCommitLimit    = (totalram + totalswap) / page_size;
@@ -2748,14 +2678,14 @@ static void get_cpu_idle_cycle_times( ULONG64 *times )
     unsigned long long idle;
     FILE *f;
 
-    memset( times, 0, cpu_count * sizeof(*times) );
+    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
     if (!(f = fopen( "/proc/stat", "r" ))) return;
 
     /* skip combined cpu statistics line. */
     fgets( line, sizeof(line), f );
 
     index = 0;
-    while (fgets( line, sizeof(line), f ) && index < cpu_count)
+    while (fgets( line, sizeof(line), f ) && index < peb->NumberOfProcessors)
     {
         count = sscanf(line, "%s %*u %*u %*u %llu", name, &idle);
 
@@ -2775,7 +2705,7 @@ static void get_cpu_idle_cycle_times( ULONG64 *times )
     static int once;
 
     if (!once++) FIXME( "SystemProcessorIdleCycleTimeInformation stub.\n" );
-    memset( times, 0, cpu_count * sizeof(*times) );
+    memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
 }
 
 #endif
@@ -3141,7 +3071,18 @@ static void get_timezone_info( RTL_DYNAMIC_TIME_ZONE_INFORMATION *tzi )
     tm1 = tm2 = *tm;
     tm1.tm_isdst = 0;
     tm2.tm_isdst = 1;
-    inverted_dst = mktime(&tm1) < mktime(&tm2);
+    {
+        /* BCD: a zone has inverse daylight saving when the same wall-clock time read as "daylight" lies exactly one
+         * hour AFTER the same time read as "standard" (measured with a negative-daylight build of Europe/Dublin, in
+         * both seasons). Wine tests only "after". Apple's C library, for a zone that has no daylight saving now,
+         * reads the "daylight" form with a daylight type from the zone's history, which is not an hour away:
+         * Asia/Singapore and Asia/Kuala_Lumpur (+2400 s, the +07:20 of 1933), America/Santo_Domingo (+1800 s),
+         * America/Danmarkshavn (+7200 s). Wine's test took those four for inverse zones and reported them one hour
+         * off (Singapore as UTC+7). No zone of Apple's data is a real inverse zone (Dublin is shipped in the form
+         * without negative daylight saving), so on iOS this is never true; the code stays for a zone that is. */
+        time_t t1 = mktime(&tm1), t2 = mktime(&tm2);
+        inverted_dst = (t1 != (time_t)-1 && t2 != (time_t)-1 && t2 - t1 == 3600);
+    }
     if (inverted_dst) bias += 60;
 
     memset(tzi, 0, sizeof(*tzi));
@@ -3335,7 +3276,8 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
             {
                 ti = (SYSTEM_EXTENDED_THREAD_INFORMATION *)((BYTE *)nt_process->ti + j * thread_info_size);
                 ti->ThreadInfo.CreateTime.QuadPart = server_thread->start_time;
-                ti->ThreadInfo.ClientId = make_client_id( server_process->pid, server_thread->tid );
+                ti->ThreadInfo.ClientId.UniqueProcess = UlongToHandle(server_process->pid);
+                ti->ThreadInfo.ClientId.UniqueThread = UlongToHandle(server_thread->tid);
                 ti->ThreadInfo.dwCurrentPriority = server_thread->current_priority;
                 ti->ThreadInfo.dwBasePriority = server_thread->base_priority;
                 get_thread_times( server_process->unix_pid, server_thread->unix_tid,
@@ -3376,6 +3318,18 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     ULONG len = 0;
 
     TRACE( "(0x%08x,%p,0x%08x,%p)\n", class, info, size, ret_size );
+
+    /* iOS-Madeira ml441 (#74): private class — hands every PE ntdll copy the
+     * address of the ONE process-wide futex queue table (unix sync.c), fixing
+     * the per-copy futex_queues split that lost RtlWakeAddress* wakes. */
+    if ((unsigned int)class == 0xf00d && size == sizeof(void *))
+    {
+        extern void *ios_get_shared_futex_queues(void);
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        *(void **)info = ios_get_shared_futex_queues();
+        if (ret_size) *ret_size = sizeof(void *);
+        return STATUS_SUCCESS;
+    }
 
     switch (class)
     {
@@ -3559,7 +3513,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         {
             static int i = 1;
             unsigned int n;
-            cpus = min(cpu_count, out_cpus);
+            cpus = min(peb->NumberOfProcessors, out_cpus);
             FIXME("stub info_class SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION\n");
             /* many programs expect these values to change so fake change */
             for (n = 0; n < cpus; n++)
@@ -3685,7 +3639,7 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
 
     case SystemInterruptInformation: /* 23 */
     {
-        len = cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION);
+        len = peb->NumberOfProcessors * sizeof(SYSTEM_INTERRUPT_INFORMATION);
         if (size >= len)
         {
             if (!info) ret = STATUS_ACCESS_VIOLATION;
@@ -3764,28 +3718,6 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
             else memcpy( info, &tz, len);
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
-        break;
-    }
-
-    case SystemNumaProcessorMap:  /* 55 */
-    {
-        SYSTEM_NUMA_INFORMATION *ret_info = info;
-        ULONG data_size;
-
-        pthread_once( &logical_proc_init_once, init_logical_proc_info );
-
-        len = sizeof(ULONG);
-        if (size < len)
-        {
-            ret = STATUS_INFO_LENGTH_MISMATCH;
-            break;
-        }
-        ret_info->HighestNodeNumber = numa_info.HighestNodeNumber;
-        data_size = offsetof(SYSTEM_NUMA_INFORMATION, ActiveProcessorsGroupAffinity[numa_info.HighestNodeNumber + 1]);
-        if (size < data_size) break;
-        len = data_size;
-        memcpy( ret_info->ActiveProcessorsGroupAffinity, numa_info.ActiveProcessorsGroupAffinity,
-                sizeof (*numa_info.ActiveProcessorsGroupAffinity) * (numa_info.HighestNodeNumber + 1) );
         break;
     }
 
@@ -4051,9 +3983,6 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemProcessorBrandString:  /* 105 */
-#if !defined(__i386__) && !defined(__x86_64__)
-        return STATUS_NOT_SUPPORTED;
-#endif
         if (!cpu_name[0]) return STATUS_NOT_SUPPORTED;
         if ((ULONG_PTR)info & 3) return STATUS_DATATYPE_MISALIGNMENT;
         len = sizeof(cpu_name);
@@ -4161,7 +4090,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
     switch (class)
     {
     case SystemProcessorIdleCycleTimeInformation:
-        len = cpu_count * sizeof(ULONG64);
+        len = peb->NumberOfProcessors * sizeof(ULONG64);
         if (!query || query_len < sizeof(USHORT) || *(USHORT *)query) return STATUS_INVALID_PARAMETER;
         if (size < len)
         {
@@ -4207,6 +4136,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
 
     case SystemCpuSetInformation:
     {
+        unsigned int cpu_count = peb->NumberOfProcessors;
         PROCESS_BASIC_INFORMATION pbi;
         HANDLE process;
 
@@ -4231,14 +4161,11 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
     }
 
     case SystemSupportedProcessorArchitectures:
-    case SystemSupportedProcessorArchitectures2:
     {
         SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION *machines = info;
         HANDLE process;
         ULONG i;
         USHORT machine = 0;
-        USHORT machines_to_return[8];
-        unsigned int machines_to_return_count = 0;
 
         if (!query || query_len < sizeof(HANDLE)) return STATUS_INVALID_PARAMETER;
         process = *(HANDLE *)query;
@@ -4253,18 +4180,7 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
             if (ret) return ret;
         }
 
-        for (i = 0; i < supported_machines_count; i++)
-        {
-#ifdef __aarch64__
-            if (class == SystemSupportedProcessorArchitectures &&
-                supported_machines[i] == IMAGE_FILE_MACHINE_AMD64)
-                continue;
-#endif
-            machines_to_return[machines_to_return_count] = supported_machines[i];
-            machines_to_return_count++;
-        }
-
-        len = (machines_to_return_count + 1) * sizeof(*machines);
+        len = (supported_machines_count + 1) * sizeof(*machines);
         if (size < len)
         {
             ret = STATUS_BUFFER_TOO_SMALL;
@@ -4273,23 +4189,20 @@ NTSTATUS WINAPI NtQuerySystemInformationEx( SYSTEM_INFORMATION_CLASS class,
         memset( machines, 0, len );
 
         /* native machine */
-        machines[0].Machine = machines_to_return[0];
+        machines[0].Machine = supported_machines[0];
         machines[0].UserMode = 1;
         machines[0].KernelMode = 1;
         machines[0].Native = 1;
-        machines[0].Process = (machines_to_return[0] == machine ||
-                               (class == SystemSupportedProcessorArchitectures &&
-                                machine == IMAGE_FILE_MACHINE_AMD64));
+        machines[0].Process = (supported_machines[0] == machine || is_machine_64bit( machine ));
         machines[0].WoW64Container = 0;
         machines[0].ReservedZero0 = 0;
-        /* other machines */
-        for (i = 1; i < machines_to_return_count; i++)
+        /* wow64 machines */
+        for (i = 1; i < supported_machines_count; i++)
         {
-            machines[i].Machine = machines_to_return[i];
+            machines[i].Machine = supported_machines[i];
             machines[i].UserMode = 1;
-            machines[i].Process = machines_to_return[i] == machine;
-            if (!is_machine_64bit( machines_to_return[i] ))
-                machines[i].WoW64Container = 1;
+            machines[i].Process = supported_machines[i] == machine;
+            machines[i].WoW64Container = 1;
         }
         ret = STATUS_SUCCESS;
         break;
@@ -4471,12 +4384,18 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     return STATUS_SUCCESS;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(WINE_IOS) /* BCD 2026-12-16. IOPS is macOS only. */
 
 static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    /* madeira-bcd (DQH5TE, Spider-Man Launcher 32-bit WPF): iOS does not expose IOKit power sources
+     * safely here; return STATUS_NOT_IMPLEMENTED instead of passing NULL CF properties to CFStringCompare. */
+    FIXME("SystemBatteryState not implemented on iOS\n");
+    return STATUS_NOT_IMPLEMENTED;
+#else
     CFTypeRef blob = IOPSCopyPowerSourcesInfo();
-    CFArrayRef sources = IOPSCopyPowerSourcesList( blob );
+    CFArrayRef sources = blob ? IOPSCopyPowerSourcesList( blob ) : NULL;
     CFIndex count, i;
     CFDictionaryRef source = NULL;
     CFTypeRef prop;
@@ -4499,10 +4418,10 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
             continue;
 
         prop = CFDictionaryGetValue( source, CFSTR(kIOPSTransportTypeKey) );
-        is_internal = !CFStringCompare( prop, CFSTR(kIOPSInternalType), 0 );
+        is_internal = (prop && CFGetTypeID( prop ) == CFStringGetTypeID()) ? !CFStringCompare( prop, CFSTR(kIOPSInternalType), 0 ) : FALSE;
 
         prop = CFDictionaryGetValue( source, CFSTR(kIOPSIsPresentKey) );
-        is_present = CFBooleanGetValue( prop );
+        is_present = (prop && CFGetTypeID( prop ) == CFBooleanGetTypeID()) ? CFBooleanGetValue( prop ) : FALSE;
 
         if (is_internal && is_present)
             break;
@@ -4521,11 +4440,11 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
     bs->BatteryPresent = TRUE;
 
     prop = CFDictionaryGetValue( source, CFSTR(kIOPSIsChargingKey) );
-    is_charging = CFBooleanGetValue( prop );
+    is_charging = (prop && CFGetTypeID( prop ) == CFBooleanGetTypeID()) ? CFBooleanGetValue( prop ) : FALSE;
 
     prop = CFDictionaryGetValue( source, CFSTR(kIOPSPowerSourceStateKey) );
 
-    if (!CFStringCompare( prop, CFSTR(kIOPSACPowerValue), 0 ))
+    if (prop && CFGetTypeID( prop ) == CFStringGetTypeID() && !CFStringCompare( prop, CFSTR(kIOPSACPowerValue), 0 ))
     {
         bs->AcOnLine = TRUE;
         if (is_charging)
@@ -4576,6 +4495,7 @@ static NTSTATUS fill_battery_state( SYSTEM_BATTERY_STATE *bs )
 
     CFRelease( sources );
     return STATUS_SUCCESS;
+#endif
 }
 
 #elif defined(__FreeBSD__)
@@ -4706,7 +4626,7 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input, 
         int i, out_cpus;
 
         if ((output == NULL) || (out_size == 0)) return STATUS_INVALID_PARAMETER;
-        out_cpus = cpu_count;
+        out_cpus = peb->NumberOfProcessors;
         if ((out_size / sizeof(PROCESSOR_POWER_INFORMATION)) < out_cpus) return STATUS_BUFFER_TOO_SMALL;
 #if defined(linux)
         {

@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for Vulkan on Wine 12 RC2 and iOS. */
 /* Wine Vulkan ICD private data structures
  *
  * Copyright 2017 Roderick Colenbrander
@@ -45,9 +46,33 @@ struct wine_cmd_pool
     VULKAN_OBJECT_HEADER( VkCommandPool, command_pool );
 };
 
+/* madeira-bcd (Vulkan for 32-bit programs). On iOS a 32-bit program lives in a guest window: its address `a` is host address
+ * B + a (wine/unixlib.h, ios_wow_host_ptr). The generated wow64 thunks convert the pointers of their argument blocks; these two
+ * helpers are for a client object's address that travels as a 64-bit NUMBER. A caller without a window (every 64-bit caller, and
+ * every platform but the iOS port) gets its argument back from both. */
+
+/* The address of a client object that arrives as a 64-bit handle value: a VkCommandPool, or the object of a debug name, tag or
+ * private data call. Nothing is mapped below 4 GB on iOS, so a non-zero value below 4 GB is a 32-bit caller's guest address. */
+static inline void *wine_vk_client_ptr(UINT64 handle)
+{
+    if (handle && !(handle >> 32)) return ios_wow_host_ptr((ULONG)handle);
+    return (void *)(UINT_PTR)handle;
+}
+
+/* The number the calling program knows a client address by (what it passed in): the address minus B when it lies in the
+ * caller's window, else unchanged (a unix object's address, a host handle, a 64-bit caller's own pointer). */
+static inline UINT64 wine_vk_client_value(UINT64 host)
+{
+#ifdef WINE_IOS
+    ULONG_PTR base = ios_wow_host_base();
+    if (base && host >= base && host - base < ((UINT64)1 << 32)) return host - base;
+#endif
+    return host;
+}
+
 static inline struct wine_cmd_pool *wine_cmd_pool_from_handle(VkCommandPool handle)
 {
-    struct vulkan_client_object *client = &command_pool_from_handle(handle)->obj;
+    struct vulkan_client_object *client = &((struct vk_command_pool *)wine_vk_client_ptr(handle))->obj;
     return (struct wine_cmd_pool *)(UINT_PTR)client->unix_handle;
 }
 
@@ -129,7 +154,7 @@ static inline void *find_next_struct32(void *s, VkStructureType t)
 {
     VkBaseOutStructure32 *header;
 
-    for (header = s; header; header = UlongToPtr(header->pNext))
+    for (header = s; header; header = ios_wow_host_ptr(header->pNext))
     {
         if (header->sType == t)
             return header;

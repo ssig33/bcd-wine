@@ -18,6 +18,11 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+/*
+ * Modified by BCD, 2026-12-10 (tools/patch-wine-h264-mft-cpu-output.py): the H.264 decoder MFT is not Direct3D aware (DXMT has no NV12 texture).
+ * Everything else in this file is as Wine's; this file stays under the license above.
+ */
+
 #include "gst_private.h"
 
 #include "mfapi.h"
@@ -841,6 +846,16 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     switch (message)
     {
     case MFT_MESSAGE_SET_D3D_MANAGER:
+    {
+        UINT32 aware = TRUE;
+        /* madeira-bcd: a decoder that says it is not Direct3D aware (the H.264 one, see h264_decoder_create) keeps
+         * system memory samples, as Windows' software decoders answer */
+        if (param && SUCCEEDED(IMFAttributes_GetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, &aware)) && !aware)
+        {
+            ERR("[h264-mft] madeira-bcd: a Direct3D manager was offered; the decoder writes to memory (E_NOTIMPL)\n");
+            return E_NOTIMPL;
+        }
+    }
         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
             return hr;
 
@@ -1188,11 +1203,7 @@ static HRESULT WINAPI media_object_GetOutputType(IMediaObject *iface, DWORD inde
     type->lSampleSize = image_size;
     type->formattype = FORMAT_VideoInfo;
     type->cbFormat = sizeof(VIDEOINFOHEADER);
-    if (!(type->pbFormat = CoTaskMemAlloc(type->cbFormat)))
-    {
-        IMFMediaType_Release(media_type);
-        return E_OUTOFMEMORY;
-    }
+    type->pbFormat = CoTaskMemAlloc(type->cbFormat);
     memset(type->pbFormat, 0, type->cbFormat);
 
     info = (VIDEOINFOHEADER *)type->pbFormat;
@@ -1731,6 +1742,14 @@ HRESULT h264_decoder_create(REFIID riid, void **out)
         return hr;
 
     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &CODECAPI_AVDecVideoAcceleration_H264, TRUE)))
+    {
+        IMFTransform_Release(&decoder->IMFTransform_iface);
+        return hr;
+    }
+    /* madeira-bcd: pictures go to memory. A Direct3D manager would make the sample allocator create DXGI_FORMAT_NV12
+     * textures, which DXMT does not have, and every ProcessOutput would fail. */
+    if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, FALSE))
+            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, FALSE)))
     {
         IMFTransform_Release(&decoder->IMFTransform_iface);
         return hr;

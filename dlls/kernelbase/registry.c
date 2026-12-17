@@ -711,7 +711,13 @@ LSTATUS WINAPI DECLSPEC_HOTPATCH RegOpenKeyExA( HKEY hkey, LPCSTR name, DWORD op
     if (!(status = RtlAnsiStringToUnicodeString( &NtCurrentTeb()->StaticUnicodeString,
                                                  &nameA, FALSE )))
     {
+#ifdef __arm64ec__
+        /* Modified by BCD on 2026-12-16. The iOS TEB patcher handles the
+         * integer load of Tib.Self. A vector load via x18 can fault. */
+        UNICODE_STRING nameW = ((TEB *)NtCurrentTeb()->Tib.Self)->StaticUnicodeString;
+#else
         UNICODE_STRING nameW = NtCurrentTeb()->StaticUnicodeString;
+#endif
         status = open_key( retkey, hkey, &nameW, options, access, FALSE );
     }
     return RtlNtStatusToDosError( status );

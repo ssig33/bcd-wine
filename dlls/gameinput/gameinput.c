@@ -19,7 +19,9 @@
 #include <stddef.h>
 #include <stdarg.h>
 
+/* Modified by BCD 2026-12-16. GameInput v0 over the iOS XInput bridge. */
 #define COBJMACROS
+#include "initguid.h"
 #include "windef.h"
 #include "winbase.h"
 
@@ -27,11 +29,11 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ginput);
+#include "bcd_gameinput.h"
 
 HRESULT WINAPI GameInputCreate( v0_IGameInput **out )
 {
-    FIXME( "out %p, stub!\n", out );
-    return E_NOTIMPL;
+    return bcd_gameinput_create(out);
 }
 
 HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )

@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for Vulkan on Wine 12 RC2 and iOS. */
 /* Wine Vulkan ICD implementation
  *
  * Copyright 2017 Roderick Colenbrander
@@ -37,8 +38,61 @@ static PFN_vkEnumerateInstanceExtensionProperties p_vkEnumerateInstanceExtension
 
 const struct vulkan_funcs *vk_funcs;
 
-static UINT64 call_vulkan_debug_report_callback;
-static UINT64 call_vulkan_debug_utils_callback;
+/* madeira-bcd (Vulkan for 32-bit programs): the two debug callback entry points are addresses in the caller's own winevulkan.dll.
+ * On iOS every Windows process of the session shares this library, and a 32-bit and a 64-bit winevulkan.dll (or two processes
+ * that loaded it at different addresses) have different ones: one pair of globals handed a process another process's address.
+ * They are kept per process (PEB); a process that initialises again replaces its own pair. With one process per library, as
+ * everywhere else, the table has one entry and is the pair of globals it replaces. */
+struct vk_process_callbacks
+{
+    void *peb;
+    UINT64 report;
+    UINT64 utils;
+};
+static struct vk_process_callbacks process_callbacks[64];
+static unsigned int process_callbacks_count, process_callbacks_next;
+static pthread_mutex_t process_callbacks_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void set_process_callbacks(UINT64 report, UINT64 utils)
+{
+    void *peb = NtCurrentTeb()->Peb;
+    unsigned int i;
+
+    pthread_mutex_lock(&process_callbacks_lock);
+    for (i = 0; i < process_callbacks_count; i++)
+        if (process_callbacks[i].peb == peb) break;
+    if (i == process_callbacks_count)
+    {
+        if (process_callbacks_count < ARRAY_SIZE(process_callbacks)) process_callbacks_count++;
+        else i = process_callbacks_next++ % ARRAY_SIZE(process_callbacks);  /* full: the oldest entry goes */
+    }
+    process_callbacks[i].peb = peb;
+    process_callbacks[i].report = report;
+    process_callbacks[i].utils = utils;
+    pthread_mutex_unlock(&process_callbacks_lock);
+}
+
+/* The calling thread's process's entry points. FALSE on a thread that is not a Windows thread (the host can report from one of its
+ * own: a Metal completion queue has no TEB, and a user callback cannot run there) and for a process that never initialised. */
+static BOOL get_process_callbacks(UINT64 *report, UINT64 *utils)
+{
+    TEB *teb = NtCurrentTeb();
+    unsigned int i;
+    BOOL found = FALSE;
+
+    if (!teb) return FALSE;
+    pthread_mutex_lock(&process_callbacks_lock);
+    for (i = 0; i < process_callbacks_count; i++)
+    {
+        if (process_callbacks[i].peb != teb->Peb) continue;
+        *report = process_callbacks[i].report;
+        *utils = process_callbacks[i].utils;
+        found = TRUE;
+        break;
+    }
+    pthread_mutex_unlock(&process_callbacks_lock);
+    return found;
+}
 
 static UINT append_string(const char *name, char *strings, UINT *strings_len)
 {
@@ -75,6 +129,7 @@ static VkBool32 debug_utils_callback_conversion(VkDebugUtilsMessageSeverityFlagB
     struct vulkan_debug_utils_messenger *object;
     struct debug_utils_object dummy_object, *objects;
     struct debug_utils_label dummy_label, *labels;
+    UINT64 report_callback, utils_callback;
     UINT size, strings_len;
     char *ptr, *strings;
     ULONG ret_len;
@@ -82,6 +137,8 @@ static VkBool32 debug_utils_callback_conversion(VkDebugUtilsMessageSeverityFlagB
     unsigned int i;
 
     TRACE("%i, %u, %p, %p\n", severity, message_types, callback_data, user_data);
+
+    if (!get_process_callbacks(&report_callback, &utils_callback)) return VK_FALSE;
 
     object = user_data;
 
@@ -115,9 +172,9 @@ static VkBool32 debug_utils_callback_conversion(VkDebugUtilsMessageSeverityFlagB
     ptr = (char *)(params + 1);
     strings = (char *)params + size;
 
-    params->dispatch.callback = call_vulkan_debug_utils_callback;
+    params->dispatch.callback = utils_callback;
     params->user_callback = object->user_callback;
-    params->user_data = object->user_data;
+    params->user_data = wine_vk_client_value(object->user_data);
     params->severity = severity;
     params->message_types = message_types;
     params->flags = callback_data->flags;
@@ -153,6 +210,7 @@ static VkBool32 debug_utils_callback_conversion(VkDebugUtilsMessageSeverityFlagB
                 free(params);
                 return VK_FALSE;
             }
+            objects[i].object_handle = wine_vk_client_value(objects[i].object_handle);
         }
     }
     params->object_count = callback_data->objectCount;
@@ -180,6 +238,7 @@ static VkBool32 debug_report_callback_conversion(VkDebugReportFlagsEXT flags, Vk
 {
     struct wine_vk_debug_report_params *params;
     struct vulkan_debug_report_callback *object;
+    UINT64 report_callback, utils_callback;
     UINT strings_len;
     ULONG ret_len;
     void *ret_ptr;
@@ -187,6 +246,8 @@ static VkBool32 debug_report_callback_conversion(VkDebugReportFlagsEXT flags, Vk
 
     TRACE("%#x, %#x, 0x%s, 0x%s, %d, %p, %p, %p\n", flags, object_type, wine_dbgstr_longlong(object_handle),
         wine_dbgstr_longlong(location), code, layer_prefix, message, user_data);
+
+    if (!get_process_callbacks(&report_callback, &utils_callback)) return VK_FALSE;
 
     object = user_data;
 
@@ -203,14 +264,14 @@ static VkBool32 debug_report_callback_conversion(VkDebugReportFlagsEXT flags, Vk
     if (!(params = malloc(sizeof(*params) + strings_len))) return VK_FALSE;
     strings = (char *)(params + 1);
 
-    params->dispatch.callback = call_vulkan_debug_report_callback;
+    params->dispatch.callback = report_callback;
     params->user_callback = object->user_callback;
-    params->user_data = object->user_data;
+    params->user_data = wine_vk_client_value(object->user_data);
     params->flags = flags;
     params->object_type = object_type;
     params->location = location;
     params->code = code;
-    params->object_handle = object->instance->p_client_handle_from_host(object->instance, object_handle);
+    params->object_handle = wine_vk_client_value(object->instance->p_client_handle_from_host(object->instance, object_handle));
     if (!params->object_handle) params->object_type = VK_DEBUG_REPORT_OBJECT_TYPE_UNKNOWN_EXT;
 
     strings_len = 0;
@@ -258,8 +319,7 @@ NTSTATUS init_vulkan(void *arg)
         return STATUS_UNSUCCESSFUL;
     }
 
-    call_vulkan_debug_report_callback = params->call_vulkan_debug_report_callback;
-    call_vulkan_debug_utils_callback = params->call_vulkan_debug_utils_callback;
+    set_process_callbacks(params->call_vulkan_debug_report_callback, params->call_vulkan_debug_utils_callback);
 
     p_vkEnumerateInstanceVersion = (PFN_vkEnumerateInstanceVersion)vk_funcs->p_vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
     p_vkEnumerateInstanceExtensionProperties = (PFN_vkEnumerateInstanceExtensionProperties)vk_funcs->p_vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
@@ -471,7 +531,7 @@ void wine_vkFreeCommandBuffers(VkDevice client_device, VkCommandPool command_poo
 VkResult wine_vkCreateCommandPool(VkDevice client_device, const VkCommandPoolCreateInfo *info, const VkAllocationCallbacks *allocator,
                                   VkCommandPool *client_command_pool_ptr)
 {
-    struct vk_command_pool *client_command_pool = command_pool_from_handle(*client_command_pool_ptr);
+    struct vk_command_pool *client_command_pool = wine_vk_client_ptr(*client_command_pool_ptr);
     struct vulkan_device *device = vulkan_device_from_handle(client_device);
     struct vulkan_instance *instance = device->physical_device->instance;
     VkCommandPool host_command_pool;
@@ -1011,7 +1071,7 @@ NTSTATUS wow64_init_vulkan(void *arg)
     struct init_params params;
     params.call_vulkan_debug_report_callback = params32->call_vulkan_debug_report_callback;
     params.call_vulkan_debug_utils_callback = params32->call_vulkan_debug_utils_callback;
-    params.extensions = UlongToPtr(params32->extensions);
+    params.extensions = ios_wow_host_ptr(params32->extensions);
     return init_vulkan(&params);
 }
 
@@ -1022,7 +1082,7 @@ NTSTATUS vk_is_available_instance_function32(void *arg)
         UINT32 instance;
         UINT32 name;
     } *params = arg;
-    return is_available_instance_function(UlongToPtr(params->instance), UlongToPtr(params->name));
+    return is_available_instance_function(ios_wow_host_ptr(params->instance), ios_wow_host_ptr(params->name));
 }
 
 NTSTATUS vk_is_available_device_function32(void *arg)
@@ -1032,5 +1092,5 @@ NTSTATUS vk_is_available_device_function32(void *arg)
         UINT32 device;
         UINT32 name;
     } *params = arg;
-    return is_available_device_function(UlongToPtr(params->device), UlongToPtr(params->name));
+    return is_available_device_function(ios_wow_host_ptr(params->device), ios_wow_host_ptr(params->name));
 }

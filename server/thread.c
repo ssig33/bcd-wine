@@ -116,6 +116,10 @@ struct context
     unsigned int            status;     /* status of the context */
     int                     cooperative;/* waiting for the cooperative suspend */
     struct context_data     regs[2];    /* context data */
+#ifdef WINE_IOS
+    int                     ios_snapshot; /* WoW64: filled by a Mach capture, not by the thread */
+    int                     ios_dirty;    /* WoW64: a SetThreadContext waits for resume_thread() */
+#endif
 };
 #define CTX_NATIVE  0  /* context for native machine */
 #define CTX_WOW     1  /* context if thread is inside WoW */
@@ -248,6 +252,29 @@ static void apply_thread_priority( struct thread *thread )
     mach_port_t thread_port, process_port = thread->process->process_port;
     int effective_priority = get_effective_thread_priority( thread );
 
+#ifdef WINE_IOS
+    /* madeira-bcd: thread priority keeps the pthread QoS (tools/patch-wine-thread-qos.py).
+     * Below the realtime band the Mach precedence/throughput/latency policies only
+     * demote a USER_INTERACTIVE guest thread onto the efficiency cores. */
+    if (effective_priority < LOW_REALTIME_PRIORITY)
+    {
+        static int keep = -1, logged;
+        if (keep < 0)
+        {
+            const char *e = getenv( "MADEIRA_WIN_THREAD_PRIORITY" );
+            keep = !(e && e[0] == '1');
+        }
+        if (logged < 24)
+        {
+            logged++;
+            fprintf( stderr, "[thread-prio] madeira-bcd tid=%04x base=%d effective=%d -> %s\n",
+                     thread->id, thread->base_priority, effective_priority,
+                     keep ? "kept at pthread QoS" : "Mach policies (MADEIRA_WIN_THREAD_PRIORITY=1)" );
+        }
+        if (keep) return;
+    }
+#endif
+
     if (!process_port) return;
     kr = mach_port_extract_right( process_port, thread->unix_tid,
                                   MACH_MSG_TYPE_COPY_SEND, &thread_port, &type );
@@ -368,6 +395,19 @@ static inline void init_thread_structure( struct thread *thread )
     thread->base_priority   = 0;
     thread->disable_boost   = 0;
     thread->suspend         = 0;
+#ifdef WINE_IOS
+    /* ml730b: MUST be initialized. mem_alloc() poisons the object with 0x55, so
+     * leaving this field alone gave every new thread ios_mach_suspended =
+     * 0x55555555 -- ios_thread_mach_hold() then took its "already held" early
+     * return and NEVER issued a real thread_suspend(), while release() called
+     * thread_resume() on threads that were never suspended (KERN_FAILURE 5).
+     * The ml730 run silently measured nothing because of this line's absence. */
+    thread->ios_mach_suspended = 0;
+    thread->ios_start_pending  = 0;   /* same 0x55 poisoning as above */
+    thread->ios_ctx_frame      = 0;
+    thread->ios_ctx_seq        = 0;
+    thread->ios_send_port      = 0;   /* madeira-bcd: wineserver-sendport-cache-v1 */
+#endif
     thread->dbg_hidden      = 0;
     thread->bypass_proc_suspend = 0;
     thread->is_system       = 0;
@@ -434,9 +474,13 @@ static struct context *create_thread_context( struct thread *thread )
 {
     struct context *context;
     if (!(context = alloc_object( &context_ops ))) return NULL;
-    context->sync        = NULL;
-    context->status      = STATUS_PENDING;
+    context->sync   = NULL;
+    context->status = STATUS_PENDING;
     context->cooperative = 0;
+#ifdef WINE_IOS
+    context->ios_snapshot = 0;   /* alloc_object() poisons with 0x55 */
+    context->ios_dirty    = 0;
+#endif
     memset( &context->regs, 0, sizeof(context->regs) );
     context->regs[CTX_NATIVE].machine = native_machine;
 
@@ -541,7 +585,16 @@ static void thread_poll_event( struct fd *fd, int event )
     assert( thread->obj.ops == &thread_ops );
 
     grab_object( thread );
-    if (event & (POLLERR | POLLHUP)) kill_thread( thread, 0 );
+    if (event & (POLLERR | POLLHUP))
+    {
+#ifdef WINE_IOS
+        /* ml586: single-thread kill on request-channel HUP — the exact shape
+         * of the 0060-family deaths; log which unix fd delivered the event */
+        fprintf( stderr, "[srv-kill] thread_poll_event tid=%04x event=0x%x request_unixfd=%d rev=ml586\n",
+                 thread->id, event, thread->request_fd ? get_unix_fd( thread->request_fd ) : -1 );
+#endif
+        kill_thread( thread, 0 );
+    }
     else if (event & POLLIN) read_request( thread );
     else if (event & POLLOUT) write_reply( thread );
     release_object( thread );
@@ -604,6 +657,12 @@ static void thread_destroy( struct object *obj )
     struct thread *thread = (struct thread *)obj;
     assert( obj->ops == &thread_ops );
 
+#ifdef WINE_IOS
+    {   /* madeira-bcd: wineserver-sendport-cache-v1: drop the cached Mach send right before destroying the thread. */
+        extern void release_thread_send_port( struct thread * );
+        release_thread_send_port( thread );
+    }
+#endif
     list_remove( &thread->entry );
     cleanup_thread( thread );
     release_object( thread->process );
@@ -916,14 +975,167 @@ static void set_thread_info( struct thread *thread,
     }
 }
 
+#ifdef WINE_IOS
+/* Thread contexts of WoW64 processes (iOS)
+ *
+ * This host has no signal-based suspend: stop_thread() takes a Mach snapshot
+ * (ios_fill_thread_context) and, unless MADEIRA_REAL_SUSPEND is set, the
+ * target keeps running while the server's suspend count goes up.  Upstream's
+ * release sites for a cached context (the select suspend-context handback)
+ * never fire either, so for 64-bit processes the first snapshot answers every
+ * later GetThreadContext and a SetThreadContext only updates that cache.
+ * That upstream behaviour is kept unchanged for 64-bit processes.
+ *
+ * For WoW64 (i386) processes -- managed runtimes' stop-the-world collectors
+ * suspend, read, sometimes redirect and resume their threads -- the context
+ * follows the thread instead:
+ *
+ *  - every stop_thread() on a suspended thread re-captures a snapshot context
+ *    (never one the thread filled in for itself, and never one that holds a
+ *    pending SetThreadContext);                       MADEIRA_CTX_REFRESH=0
+ *  - a thread created suspended reports its own start context instead of a
+ *    snapshot of a half-initialised thread;           MADEIRA_CTX_START_WAIT=0
+ *  - SetThreadContext is refused on a running thread; on a suspended one it
+ *    only updates the cached context and marks it dirty, and resume_thread()
+ *    applies it when the suspend count reaches zero, before a persistent Mach
+ *    hold is released (apply-on-resume).  ios_apply_resume_context() in the
+ *    Madeira iOS layer writes it into the syscall frame the capture came from,
+ *    or into the halted thread's state, and only while the frame and syscall
+ *    sequence recorded at capture are unchanged; otherwise it drops the write
+ *    and reports it once.  Writing into whatever frame the thread happens to
+ *    be in at Set time (a different syscall than the one GetThreadContext
+ *    saw) is exactly the race this avoids.            MADEIRA_CTX_SET=0
+ *
+ * ios_apply_resume_context is a weak reference: without it, a dirty context
+ * is simply not applied (upstream's cache-only behaviour). */
+extern int ios_fill_thread_context( struct thread *, struct context_data *, struct context_data * );
+extern int ios_apply_resume_context( struct thread *thread, const struct context_data *native,
+                                     const struct context_data *wow ) __attribute__((weak));
+
+static int ctx_refresh = -1, ctx_start_wait = -1, ctx_set = -1;
+
+/* default-on switches for WoW64 processes; "0" disables */
+static int ios_ctx_switch( int *cache, const char *name )
+{
+    if (*cache < 0)
+    {
+        const char *e = getenv( name );
+        *cache = !(e && e[0] == '0');
+    }
+    return *cache;
+}
+
+static int ios_wow_ctx_set_on( struct thread *thread )
+{
+    return ios_process_is_wow64( thread->process ) && ios_ctx_switch( &ctx_set, "MADEIRA_CTX_SET" );
+}
+
+/* re-capture a WoW64 thread's snapshot context (stop_thread on an existing context) */
+static void ios_wow_ctx_refresh( struct thread *thread )
+{
+    struct context_data fresh[2];
+
+    if (!thread->context->ios_snapshot || thread->context->ios_dirty) return;
+    if (thread == current || !is_process_init_done( thread->process )) return;
+    if (!ios_ctx_switch( &ctx_refresh, "MADEIRA_CTX_REFRESH" )) return;
+
+    memset( fresh, 0, sizeof(fresh) );
+    fresh[CTX_NATIVE].machine = native_machine;
+    if (!ios_fill_thread_context( thread, &fresh[CTX_NATIVE], &fresh[CTX_WOW] )) return;
+    thread->context->regs[CTX_NATIVE] = fresh[CTX_NATIVE];
+    thread->context->regs[CTX_WOW]    = fresh[CTX_WOW];
+    /* A capture that failed the first time (process init not finished, no
+     * Mach port yet) left the context PENDING; a later one completes it. */
+    if (thread->context->status == STATUS_PENDING)
+    {
+        thread->context->status = STATUS_SUCCESS;
+        signal_sync( thread->context->sync );
+    }
+}
+
+/* resume_thread(): apply a SetThreadContext made while the thread was suspended */
+static void ios_wow_ctx_apply( struct thread *thread )
+{
+    static unsigned int failures;
+
+    thread->context->ios_dirty = 0;
+    if (!ios_apply_resume_context) return;
+    if (!ios_apply_resume_context( thread, &thread->context->regs[CTX_NATIVE],
+                                   &thread->context->regs[CTX_WOW] ) && failures++ < 8)
+        fprintf( stderr, "[ctx-set] tid=%04x: SetThreadContext not applied (thread left the "
+                 "captured syscall frame)\n", thread->id );
+}
+#endif
+
 /* stop a thread (at the Unix level) */
 void stop_thread( struct thread *thread )
 {
+#ifdef WINE_IOS
+    if (thread->context)
+    {
+        /* WoW64 processes: a cached Mach snapshot is not a context (see below) */
+        if (ios_process_is_wow64( thread->process )) ios_wow_ctx_refresh( thread );
+        return;
+    }
+#endif
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
+#ifdef WINE_IOS
+    if (ios_process_is_wow64( thread->process ))
+    {
+        /* Mark it refreshable BEFORE the first capture, so a capture that fails
+         * (no port yet, init not finished) does not wedge the context in
+         * STATUS_PENDING for the rest of the thread's life. */
+        thread->context->ios_snapshot = 1;
+        /* A thread still starting up reports its own context: leave it PENDING,
+         * exactly as upstream does before the target stops.  The reader waits on
+         * the context sync and receives what the thread posts from
+         * wait_suspend(), and a SetThreadContext made meanwhile is applied by the
+         * thread itself on resume. */
+        if (thread->ios_start_pending && thread != current)
+        {
+            thread->context->ios_snapshot = 0;
+            if (debug_level) fprintf( stderr, "%04x: context read before its start: waiting for the thread\n",
+                                      thread->id );
+            return;
+        }
+    }
+#endif
     /* can't stop a thread while initialisation is in progress */
-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
+    if (!is_process_init_done(thread->process)) return;
+#ifdef WINE_IOS
+    /* iOS (task #32): POSIX signal suspend is dead (SIGUSR1 via __pthread_kill
+     * never runs the target's usr1_handler), so the target-fills-its-own-context
+     * path never completes and GetThreadContext hung forever. Capture the
+     * context synchronously via Mach (thread_suspend + thread_get_state + read
+     * the guest CPU-area context) and signal the sync so the client returns
+     * without STATUS_PENDING. */
+    {
+        extern int ios_fill_thread_context( struct thread *, struct context_data *,
+                                            struct context_data * );
+        if (ios_fill_thread_context( thread, &thread->context->regs[CTX_NATIVE],
+                                     &thread->context->regs[CTX_WOW] ))
+        {
+            thread->context->status = STATUS_SUCCESS;
+            signal_sync( thread->context->sync );
+        }
+    }
+#else
+    send_thread_signal( thread, SIGUSR1 );
+#endif
 }
+
+#ifdef WINE_IOS
+/* The first thread's start wait was cleared (process.c, init_process_done).  A
+ * context left PENDING by an earlier reader becomes refreshable, so the next
+ * stop_thread() captures it instead of waiting for a start post that never
+ * comes.  (Not captured here: this runs in the thread's own request.) */
+void ios_start_wait_cleared( struct thread *thread )
+{
+    if (thread->context && thread->context->status == STATUS_PENDING)
+        thread->context->ios_snapshot = 1;
+}
+#endif
 
 /* suspend a thread */
 int suspend_thread( struct thread *thread )
@@ -931,10 +1143,55 @@ int suspend_thread( struct thread *thread )
     int old_count = thread->suspend;
     if (thread->suspend < MAXIMUM_SUSPEND_COUNT)
     {
+#ifdef WINE_IOS
+        /* ml730: tell the capture that this halt is meant to LAST, so it can keep
+         * the thread_suspend() it already took rather than resuming and leaving a
+         * window in which the target exits its blocking region. */
+        extern struct thread *ios_pending_persistent_hold;
+        extern int ios_thread_mach_hold( struct thread * );
+        extern int ios_real_suspend_enabled(void);
+        if (ios_real_suspend_enabled() && !thread->suspend)
+            ios_pending_persistent_hold = thread;
+#endif
         if (!is_thread_suspended( thread )) stop_thread( thread );
         thread->suspend++;
+#ifdef WINE_IOS
+        ios_pending_persistent_hold = NULL;
+        /* stop_thread() can bail out early (context already captured, or process
+         * init not finished), in which case no hold was established. Take it here.
+         * Idempotent: a no-op when the capture already claimed one. */
+        if (ios_real_suspend_enabled() && thread->suspend == 1)
+            ios_thread_mach_hold( thread );
+#endif
     }
     else set_error( STATUS_SUSPEND_COUNT_EXCEEDED );
+#ifdef WINE_IOS
+    /* ml714: does anything actually suspend threads here, and does the count come back down?
+     *
+     * This matters more on iOS than elsewhere because stop_thread() does NOT stop anything:
+     * POSIX signal suspend is dead (task #32), so it takes a Mach context SNAPSHOT and lets
+     * the target keep running. The server's suspend counter is still incremented though, and
+     * that counter gates two things -- wake_thread() returns -1 and lock acquisition returns 0
+     * for a thread that is_thread_suspended(). So a thread that is "suspended" in bookkeeping
+     * but still running can never be woken or granted a critical section, which is exactly the
+     * shape of the Marvel Cosmic Invasion stall: one thread owning a Mono critical section
+     * while six queue behind it and the owner polls for a thread-info record forever.
+     *
+     * Log-only, capped. If a suspend of one of the blocked tids appears here with no matching
+     * resume, that is the deadlock; if nothing appears at all, suspension is not involved and
+     * the theory is dead. */
+    /* ml730: ml714 capped this at 64 lines and BOTH directions hit the cap, so a
+     * per-tid balance computed from the log was truncation, not data. Aggregate
+     * instead -- and keep it cheap, because this code path is what we are timing. */
+    {
+        static unsigned int n_susp;
+        n_susp++;
+        if (n_susp <= 8 || n_susp % 256 == 0)
+            fprintf( stderr, "[srv-suspend] ml730 SUSPEND #%u tid=%04x by=%04x count %d->%d held=%d\n",
+                     n_susp, thread->id, current ? current->id : 0, old_count, thread->suspend,
+                     thread->ios_mach_suspended );
+    }
+#endif
     return old_count;
 }
 
@@ -942,15 +1199,55 @@ int suspend_thread( struct thread *thread )
 int resume_thread( struct thread *thread )
 {
     int old_count = thread->suspend;
+#ifdef WINE_IOS
+    {   /* ml730: aggregate, same reasoning as the suspend side */
+        static unsigned int n_res;
+        n_res++;
+        if (n_res <= 8 || n_res % 256 == 0)
+            fprintf( stderr, "[srv-suspend] ml730 RESUME  #%u tid=%04x by=%04x count %d->%d held=%d\n",
+                     n_res, thread->id, current ? current->id : 0, old_count,
+                     old_count > 0 ? old_count - 1 : 0, thread->ios_mach_suspended );
+    }
+#endif
     if (thread->suspend > 0)
     {
-        if (!(--thread->suspend)) resume_delayed_debug_events( thread );
+        if (!(--thread->suspend))
+        {
+            resume_delayed_debug_events( thread );
+#ifdef WINE_IOS
+            /* WoW64: apply a SetThreadContext made while suspended, while a
+             * persistent Mach hold (if any) still stops the thread. */
+            if (thread->context && thread->context->ios_dirty) ios_wow_ctx_apply( thread );
+            {   /* ml730: final logical resume releases exactly one physical hold */
+                extern int ios_thread_mach_release( struct thread * );
+                ios_thread_mach_release( thread );
+            }
+#endif
+        }
         if (!is_thread_suspended( thread )) wake_thread( thread );
     }
     return old_count;
 }
 
 /* add a thread to an object wait queue; return 1 if OK, 0 on error */
+/* iOS-Madeira ml687: does this thread's active wait actually reference `obj`?
+ * struct thread_wait is private to this file, so [srv-stuck] in queue_ios.c
+ * cannot walk it directly. entry->obj holds the WRAPPER (set at line ~1162 via
+ * grab_object(obj)); object_sync_add_queue resolves the sync internally, so the
+ * comparison here must be against the wrapper too.
+ * Returns 1 linked, 0 not linked, -1 no wait at all. */
+int ios_thread_wait_links( struct thread *t, struct object *obj )
+{
+    struct thread_wait *w;
+    int i;
+    if (!t || !obj) return -1;
+    if (!t->wait) return -1;
+    for (w = t->wait; w; w = w->next)
+        for (i = 0; i < w->count; i++)
+            if (w->queues[i].obj == obj) return 1;
+    return 0;
+}
+
 int add_queue( struct object *obj, struct wait_queue_entry *entry )
 {
     list_add_tail( &obj->wait_queue, &entry->entry );
@@ -1021,6 +1318,19 @@ static int object_sync_signaled( struct object *obj, struct wait_queue_entry *en
     return ret;
 }
 
+#ifdef WINE_IOS
+/* Madeira fastsync: give back a token that object_sync_signaled() claimed on
+ * behalf of a wait-all that then turned out not to be satisfiable.  A no-op
+ * for every object except a cell-backed auto-reset event or semaphore. */
+static void object_sync_unclaim( struct object *obj )
+{
+    struct object *sync = get_obj_sync( obj );
+    madeira_event_sync_unclaim( sync );
+    madeira_semaphore_sync_unclaim( sync );   /* both are ops-checked */
+    release_object( sync );
+}
+#endif
+
 void signal_sync( struct object *obj )
 {
     obj->ops->signal( obj, 0, 1 );
@@ -1032,6 +1342,16 @@ void reset_sync( struct object *obj )
 }
 
 /* finish waiting */
+/* iOS-Madeira ml808: the ml807 wait-begin/end hooks were REMOVED from here.
+ *
+ * wait_on/end_wait are the hottest and earliest paths in the server -- they run
+ * long before any guest code -- and instrumenting them wedged startup outright:
+ * FEX never reached ProcessInit, the log stopped after the first send_client_fd,
+ * and the app sat at 8 threads. The per-object SET/reset counters in event.c
+ * answer the primary question ("was this event ever signalled") without
+ * touching this path at all. If wait timing is needed later it must be
+ * collected somewhere cold, not here. */
+
 static unsigned int end_wait( struct thread *thread, unsigned int status )
 {
     struct thread_wait *wait = thread->wait;
@@ -1153,6 +1473,13 @@ static int check_wait( struct thread *thread )
         for (i = 0, entry = wait->queues; i < wait->count; i++, entry++)
             not_ok |= !object_sync_signaled( entry->obj, entry );
         if (!not_ok) return STATUS_WAIT_0;
+#ifdef WINE_IOS
+        /* Madeira fastsync: on the WaitAny path a signaled object is satisfied
+         * at once, so a claim taken in `signaled' is always consumed.  Here
+         * nothing calls satisfied, so hand every claim back. */
+        for (i = 0, entry = wait->queues; i < wait->count; i++, entry++)
+            object_sync_unclaim( entry->obj );
+#endif
     }
     else
     {
@@ -1254,6 +1581,16 @@ static void thread_timeout( void *ptr )
     wait->user = NULL;
     if (thread->wait != wait) return; /* not the top-level wait, ignore it */
     if (is_thread_suspended( thread )) return;  /* suspended, ignore it */
+
+#ifdef WINE_IOS
+    /* Madeira fastsync: ask the objects before declaring a timeout.  With
+     * cells, a client can raise an object without a request, and the
+     * wake-only request that follows can still be in the socket when this
+     * timer fires; wake_thread() runs check_wait(), which tests the objects
+     * first and otherwise returns the same STATUS_TIMEOUT by the same path.
+     * Only while fastsync cells exist; otherwise upstream's order. */
+    if (madeira_fastsync_cells_on() && wake_thread( thread ) != 0) return;
+#endif
 
     if (debug_level) fprintf( stderr, "%04x: *wakeup* signaled=TIMEOUT\n", thread->id );
     end_wait( thread, STATUS_TIMEOUT );
@@ -1395,6 +1732,212 @@ static inline int is_in_apc_wait( struct thread *thread )
     return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
 }
 
+#ifdef WINE_IOS
+/* An async I/O APC for a busy thread was dropped, and the I/O completed with nothing done.
+ *
+ * When an overlapped operation becomes ready, async_terminate queues APC_ASYNC_IO to the thread
+ * that started it; that thread's ntdll then does the client half (the actual recv, or fetching an
+ * accept's addresses) and reports the result. If the thread is not waiting in the server, queue_apc
+ * interrupts it with SIGUSR1. On iOS that can never work: there is no per-process task port, so
+ * send_thread_signal always fails, queue_apc returned 0, and thread_apc_destroy then completed
+ * the async with the APC's own status and 0 bytes: STATUS_ALERTED (0x101) for a ready receive,
+ * STATUS_SUCCESS for one the server finished. The program saw a successful receive of 0 bytes,
+ * which any TCP user reads as the peer closing the connection, or an accept with no addresses.
+ *
+ * The client half of APC_ASYNC_IO is not tied to the issuing thread (queue_apc already hands it
+ * to another thread of the process when the issuer has exited), and the server wakes one alerted
+ * async per queue at a time, so ordering on a socket is unchanged. So instead of dropping it: give
+ * it to a thread of the same process that is waiting in the server. If none is, it is dropped as
+ * before. It is never left queued on the busy thread: that thread's next wait may be an in-process
+ * one (on the very event this I/O will set), which a system APC does not interrupt, since only
+ * user APCs signal alert_sync. Explorer's first RPC call to services.exe hung that way on every
+ * virtual desktop start, and the taskbar never painted. Only this failure path changes, and only
+ * for APC_ASYNC_IO; other system APCs are unchanged. [apc-requeue] logs the first 16 handovers
+ * (then every 1024th) with the APC's status and thread ids only.
+ * MADEIRA_APC_REQUEUE=0 restores the drop. */
+static int ios_apc_busy_queue_enabled( void );
+
+static int ios_apc_requeue_enabled( void )
+{
+    /* On by default: an async I/O completion for a busy thread goes to a waiting thread of
+     * its process, if there is one, instead of failing the I/O. 0 always drops it again. */
+    const char *e = getenv( "MADEIRA_APC_REQUEUE" );
+    int enabled = !(e && e[0] == '0');
+    static int said = -1;
+
+    /* BCD (build 660): the variable is read on every call, not once per app run. This server runs again
+     * in the same process for the next session of the app run (see ios_real_suspend_enabled, mach_ios.c),
+     * and a value kept from the first read gave every later game the first game's setting. The first read
+     * of an app run says what it always said; after that a line is written only when the value changes. */
+    if (enabled != said)
+    {
+        said = enabled;
+        fprintf( stderr, "[apc-requeue] %s (MADEIRA_APC_REQUEUE=0 restores dropping async I/O APCs "
+                 "for busy threads)\n", enabled ? "on" : "off" );
+        if (enabled) ios_apc_busy_queue_enabled();   /* ajan14/ea-mono: says so if the switch is set */
+    }
+    return enabled;
+}
+
+/* ajan14/ea-mono (2026-10-23): an async I/O APC for the only thread of a process that is running.
+ *
+ * The EA app installer's MSI package runs its managed custom actions out of process: msiexec's
+ * custom action server (SfxCA.dll from WiX) starts rundll32.exe, which asks the server over a named
+ * pipe for every MSI call (RemoteMsiSession, one request, one response, each an overlapped
+ * ReadFile/WriteFile followed by a wait on the OVERLAPPED event). rundll32 has a single thread until
+ * the CLR starts. Its first response (the data of a pending pipe read: status STATUS_ALERTED, "the
+ * client fetches the output data") arrived while that thread was still running, not yet waiting in
+ * the server, so no waiting thread existed and the APC was dropped above: the read finished with
+ * STATUS_ALERTED and no data (log: "[apc-requeue] #4 ... status=00000101 for busy thread 01c0 ->
+ * dropped, no waiting thread"), SfxCA's ReadPipe took that for a broken pipe and closed its end,
+ * the server's read ended with STATUS_PIPE_BROKEN, and every later MSI call of the custom action
+ * (DTF's RemotableNativeMethods reads a response through a NULL pointer, Mono raises
+ * NullReferenceException) failed: JunoInitializeSession returned 1603.
+ *
+ * With MADEIRA_APC_BUSY_QUEUE=1 the APC stays on the busy thread when nobody else can take it. The
+ * thread runs it at its next wait in the server: check_wait returns STATUS_KERNEL_APC for any
+ * interruptible wait, and a fastsync wait parks in process for at most MADEIRA_FASTSYNC_CAP_US (2 ms)
+ * before it falls through to the server. It is not done when the process has the in-process engine
+ * (madsync: thread->alert_sync exists), where a wait can sit outside the server without a bound
+ * and a system APC does not interrupt it (the services.exe case described above). Off (unset or
+ * anything but 1) nothing changes: the APC is dropped as before. The EA app's launcher entry sets
+ * it, and auto-tune adds it after the failure; a working program never sees the new path.
+ * [apc-requeue] says "kept on the busy thread" for these. */
+static int ios_apc_busy_queue_enabled( void )
+{
+    /* BCD (build 660): read on every call, for the reason given in ios_apc_requeue_enabled: the EA app's
+     * entry, the Dock's Ubisoft sessions and two auto-tune rules set it for one session, and the cached
+     * value kept it on for every later game of the app run although the app clears the variable when the
+     * session ends. Said when it turns on (the old line) and when it turns off after it was on. */
+    static int said;   /* 1 while the "on" line is the last thing said */
+    const char *e = getenv( "MADEIRA_APC_BUSY_QUEUE" );
+    int enabled = e && e[0] == '1';
+
+    if (enabled != said)
+    {
+        said = enabled;
+        if (enabled)
+            fprintf( stderr, "[apc-requeue] MADEIRA_APC_BUSY_QUEUE=1: an async I/O APC nobody else can take "
+                     "stays on its busy thread (no in-process engine)\n" );
+        else
+            fprintf( stderr, "[apc-requeue] MADEIRA_APC_BUSY_QUEUE is no longer 1: such an APC is dropped again when "
+                     "nobody else can take it\n" );
+    }
+    return enabled;
+}
+
+/* BCD: an async I/O APC for the thread that issued a blocking (synchronous) request.
+ *
+ * From Madeira's Wine fork (commit 243c626d56f, "server: retain blocking I/O completions on the
+ * issuing thread", by intraducine): a pending synchronous request with a live wait handle always
+ * enters wait_async() on that handle on its issuing thread after the request reply, so its
+ * completion APC may stay queued on the issuer until that server wait runs it, instead of being
+ * dropped when no other thread of the process is waiting in the server. Madeira does this in
+ * every session. In BCD the "dropped, no waiting thread" line is in half of all logs (1,962 of
+ * the 3,881 log files of 2026-10-20 to 2026-11-10), working games among them, so the old path
+ * stays the default and this one is a switch: MADEIRA_APC_DEFER_ISSUER=1 keeps such an APC on
+ * its issuing thread ("[apc-requeue] ... -> issuing thread"). Unset or anything else: nothing
+ * changes. It is looked at before MADEIRA_APC_BUSY_QUEUE, and unlike that switch it also applies
+ * when the process has the in-process engine (thread->alert_sync), because the issuer's next
+ * wait is a server wait. */
+static int ios_apc_defer_issuer_enabled( void )
+{
+    /* Read on every call, like ios_real_suspend_enabled (build/wineserver/mach_ios.c): a game's own file sets the
+     * variable for its session, the app clears it when the session ends, and this server runs again in the same
+     * process for the next session of the app run. A value kept from the first read would give a later game the
+     * earlier game's setting. The call is made only on the path where no waiting thread was found. Only the exact
+     * value 1 turns it on. Said when it turns on, and when it turns off after it was on. */
+    static int said;   /* 1 while the "on" line is the last thing said */
+    const char *e = getenv( "MADEIRA_APC_DEFER_ISSUER" );
+    int enabled = e && e[0] == '1' && !e[1];
+
+    if (enabled != said)
+    {
+        said = enabled;
+        if (enabled)
+            fprintf( stderr, "[apc-requeue] MADEIRA_APC_DEFER_ISSUER=1: the completion APC of a pending synchronous "
+                     "request stays on its issuing thread when no other thread can take it\n" );
+        else
+            fprintf( stderr, "[apc-requeue] MADEIRA_APC_DEFER_ISSUER is no longer 1: such an APC is dropped again when "
+                     "no other thread can take it\n" );
+    }
+    return enabled;
+}
+
+/* A waiting thread, the synchronous request's future waiter (MADEIRA_APC_DEFER_ISSUER=1), the busy
+ * thread itself (MADEIRA_APC_BUSY_QUEUE=1), or NULL to drop it as before. */
+static struct thread *ios_apc_requeue_target( struct thread *thread, const struct thread_apc *apc )
+{
+    static unsigned int count;
+    struct thread *candidate, *target = NULL;
+    const char *kept = "kept on the busy thread";
+
+    if (apc->call.type != APC_ASYNC_IO || !ios_apc_requeue_enabled()) return NULL;
+    LIST_FOR_EACH_ENTRY( candidate, &thread->process->thread_list, struct thread, proc_entry )
+    {
+        if (candidate == thread || candidate->state == TERMINATED || is_thread_suspended( candidate )) continue;
+        if (candidate->wait && (candidate->wait->flags & SELECT_INTERRUPTIBLE))
+        {
+            target = candidate;
+            break;
+        }
+    }
+    if (!target && ios_apc_defer_issuer_enabled() && async_can_defer_to_issuer( apc->owner, thread ))
+    {
+        target = thread;
+        kept = "issuing thread";
+    }
+    if (!target && !thread->alert_sync && ios_apc_busy_queue_enabled()) target = thread;   /* ajan14/ea-mono */
+    count++;
+    if (count <= 16 || !(count & 1023))
+        fprintf( stderr, "[apc-requeue] #%u async I/O APC status=%08x for busy thread %04x -> %s %04x\n",
+                 count, apc->call.async_io.status, thread->id,
+                 target == thread ? kept :
+                 target ? "waiting thread" : "dropped, no waiting thread", target ? target->id : 0 );
+    return target;
+}
+
+/* ml2015: a process-wide system APC failed whenever every thread of the target was busy.
+ *
+ * Another process's handle work (DuplicateHandle with DUPLICATE_CLOSE_SOURCE, remote virtual
+ * memory calls, CreateRemoteThread) runs as a system APC in the target process. queue_apc first
+ * looks for a thread waiting in the server, else interrupts one with SIGUSR1. On iOS the signal
+ * can never be sent (there is no per-process task port, so send_thread_signal always fails), so a
+ * target whose threads were all running failed at once with STATUS_PROCESS_IS_TERMINATING, which
+ * the caller sees as ERROR_ACCESS_DENIED. Seen on device: an MSI package's custom-action server
+ * had just written its thread handle and was on its way back to its pipe read when the client
+ * duplicated that handle, so the action returned 5 and the install ended with 1603.
+ *
+ * Instead queue it on the process's first live thread; that thread runs system APCs at its next
+ * interruptible server wait (check_wait returns STATUS_KERNEL_APC), which is where the signal
+ * would have sent it too, only later. The caller already waits for the APC's completion.
+ * MADEIRA_PROCESS_APC_QUEUE=0 restores the failure. */
+static struct thread *ios_process_apc_fallback( struct process *process, const struct thread_apc *apc )
+{
+    static int enabled = -1;
+    static unsigned int count;
+    struct thread *candidate;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_PROCESS_APC_QUEUE" );
+        enabled = !(e && e[0] == '0');
+    }
+    if (!enabled) return NULL;
+    LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
+    {
+        if (candidate->state == TERMINATED) continue;
+        count++;
+        if (count <= 16 || !(count & 1023))
+            fprintf( stderr, "[process-apc] ml2015 #%u type=%u pid %04x has no waiting thread -> queued on %04x "
+                     "(MADEIRA_PROCESS_APC_QUEUE=0 fails it)\n",
+                     count, apc->call.type, process->id, candidate->id );
+        return candidate;
+    }
+    return NULL;
+}
+#endif
+
 /* queue an existing APC to a given thread */
 static int queue_apc( struct process *process, struct thread *thread, struct thread_apc *apc )
 {
@@ -1429,6 +1972,9 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
                 }
             }
         }
+#ifdef WINE_IOS
+        if (!thread) thread = ios_process_apc_fallback( process, apc );
+#endif
         if (!thread) return 0;  /* nothing found */
         if (!(queue = get_apc_queue( thread, apc->call.type ))) return 1;
     }
@@ -1439,7 +1985,17 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         /* send signal for system APCs if needed */
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
         {
-            if (!send_thread_signal( thread, SIGUSR1 )) return 0;
+            if (!send_thread_signal( thread, SIGUSR1 ))
+            {
+#ifdef WINE_IOS
+                struct thread *target = ios_apc_requeue_target( thread, apc );
+                if (!target) return 0;
+                thread = target;
+                if (!(queue = get_apc_queue( thread, apc->call.type ))) return 1;
+#else
+                return 0;
+#endif
+            }
         }
         /* cancel a possible previous APC with the same owner */
         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );
@@ -1584,6 +2140,18 @@ int thread_get_inflight_fd( struct thread *thread, int client )
 void kill_thread( struct thread *thread, int violent_death )
 {
     if (thread->state == TERMINATED) return;  /* already killed */
+#ifdef WINE_IOS
+    fprintf( stderr, "[srv-kill] kill_thread tid=%04x pid=%04x violent=%d rev=ml586\n",
+             thread->id, thread->process->id, violent_death );
+#endif
+#ifdef WINE_IOS
+    {   /* ml730: never leave a dying thread frozen by one of our persistent Mach
+         * holds -- it would never run its own teardown. Releasing is safe even if
+         * the thread is already gone; the port lookup simply fails. */
+        extern int ios_thread_mach_release( struct thread * );
+        ios_thread_mach_release( thread );
+    }
+#endif
     thread->state = TERMINATED;
     thread->exit_time = current_time;
     if (current == thread) current = NULL;
@@ -1680,8 +2248,22 @@ DECL_HANDLER(new_thread)
 
     if ((thread = create_thread( request_fd, process, params.sd )))
     {
+#ifdef WINE_IOS
+        /* ml586: which process a new thread gets filed under, and by whom —
+         * a misfiled thread dies with its false parent's teardown */
+        fprintf( stderr, "[srv-own] new_thread tid=%04x pid=%04x requester=%04x request_unixfd=%d rev=ml586\n",
+                 thread->id, process->id, current->id, request_fd );
+#endif
         thread->system_regs = current->system_regs;
-        if (req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) thread->suspend++;
+        if (req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED)
+        {
+            thread->suspend++;
+#ifdef WINE_IOS
+            /* see the start-context note in stop_thread() */
+            if (ios_process_is_wow64( process ) && ios_ctx_switch( &ctx_start_wait, "MADEIRA_CTX_START_WAIT" ))
+                thread->ios_start_pending = 1;
+#endif
+        }
         thread->is_system = req->is_system;
         thread->dbg_hidden = !!(req->flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER);
         thread->bypass_proc_suspend = !!(req->flags & THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE);
@@ -1701,6 +2283,9 @@ done:
 
 static int init_thread( struct thread *thread, int reply_fd, int wait_fd )
 {
+#ifdef WINE_IOS
+    int fdt_client_reply = reply_fd, fdt_client_wait = wait_fd;
+#endif
     if ((reply_fd = thread_get_inflight_fd( thread, reply_fd )) == -1)
     {
         set_error( STATUS_TOO_MANY_OPENED_FILES );
@@ -1720,6 +2305,11 @@ static int init_thread( struct thread *thread, int reply_fd, int wait_fd )
 
     if (fcntl( reply_fd, F_SETFL, O_NONBLOCK ) == -1) goto error;
 
+#ifdef WINE_IOS
+    /* ml586: client fd number -> server-side dup number mapping per thread */
+    fprintf( stderr, "[srv-own] init_thread tid=%04x pid=%04x reply=%d->srv%d wait=%d->srv%d rev=ml586\n",
+             thread->id, thread->process->id, fdt_client_reply, reply_fd, fdt_client_wait, wait_fd );
+#endif
     thread->reply_fd = create_anonymous_fd( &thread_fd_ops, reply_fd, &thread->obj, 0 );
     thread->wait_fd  = create_anonymous_fd( &thread_fd_ops, wait_fd, &thread->obj, 0 );
     return thread->reply_fd && thread->wait_fd;
@@ -1762,7 +2352,9 @@ DECL_HANDLER(init_first_thread)
     if ((fd = get_inproc_device_fd()) >= 0)
     {
         reply->inproc_device = get_process_id( process ) | 1;
+#ifndef WINE_IOS   /* ml1058: the device is a constant pseudo fd on iOS; nothing to send */
         send_client_fd( process, fd, reply->inproc_device );
+#endif
     }
 }
 
@@ -1788,6 +2380,11 @@ DECL_HANDLER(init_thread)
     set_thread_affinity( current, current->affinity );
 
     reply->suspend = (is_thread_suspended( current ) || current->context != NULL);
+#ifdef WINE_IOS
+    /* a thread told not to park will never post a start context, so later
+     * reads fall back to the ordinary capture */
+    if (!reply->suspend) current->ios_start_pending = 0;
+#endif
 }
 
 /* terminate a thread */
@@ -1974,6 +2571,9 @@ DECL_HANDLER(select)
         ctx->cooperative = 0;
         current->suspend_cookie = req->cookie;
         signal_sync( ctx->sync );
+#ifdef WINE_IOS
+        current->ios_start_pending = 0;   /* it posted its start context */
+#endif
     }
 
     if (!req->cookie) goto invalid_param;
@@ -2301,11 +2901,28 @@ DECL_HANDLER(set_thread_context)
         set_error( STATUS_ACCESS_DENIED );
     else if (thread->state == TERMINATED)
         set_error( STATUS_UNSUCCESSFUL );
+#ifdef WINE_IOS
+    /* WoW64: a SetThreadContext is only reliable on a suspended thread (the same
+     * rule Windows documents).  This host cannot stop a running thread to apply
+     * one, so refuse instead of pretending (see ios_wow_ctx_apply). */
+    else if (thread != current && ios_wow_ctx_set_on( thread ) &&
+             !is_thread_suspended( thread ))
+        set_error( STATUS_UNSUCCESSFUL );
+#endif
     else
     {
         unsigned int flags = system_flags & contexts[CTX_NATIVE].flags;
 
-        if (thread != current) stop_thread( thread );
+        if (thread != current)
+        {
+#ifdef WINE_IOS
+            /* WoW64: do not re-capture here.  The context the caller modified
+             * is the one its GetThreadContext returned, and ios_ctx_frame /
+             * ios_ctx_seq must keep describing that capture. */
+            if (!(ios_wow_ctx_set_on( thread ) && thread->context))
+#endif
+            stop_thread( thread );
+        }
         else if (flags) set_thread_context( thread, &contexts[CTX_NATIVE], flags );
 
         if (thread->context && !get_error())
@@ -2334,6 +2951,13 @@ DECL_HANDLER(set_thread_context)
                 copy_context( ctx, &contexts[CTX_NATIVE], native_flags );
                 ctx->flags |= native_flags;
             }
+#ifdef WINE_IOS
+            /* A context the thread filled in for itself (it is parked in
+             * wait_suspend()) is applied by the thread on resume, as upstream.
+             * A Mach snapshot is applied by resume_thread(). */
+            if (thread != current && ios_wow_ctx_set_on( thread ) && thread->context->ios_snapshot)
+                thread->context->ios_dirty = 1;
+#endif
         }
     }
 
@@ -2399,6 +3023,11 @@ DECL_HANDLER(get_inproc_alert_fd)
     else
     {
         reply->handle = get_thread_id( current ) | 1; /* arbitrary token */
+#ifdef WINE_IOS
+        { extern void madsync_post( unsigned int pid, unsigned int handle, int fd );
+          madsync_post( get_process_id( current->process ), reply->handle, fd ); }   /* ml1058 */
+#else
         send_client_fd( current->process, fd, reply->handle );
+#endif
     }
 }

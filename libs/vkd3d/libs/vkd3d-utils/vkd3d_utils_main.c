@@ -390,6 +390,122 @@ static enum vkd3d_shader_target_type get_target_for_profile(const char *profile)
     return VKD3D_SHADER_TARGET_DXBC_TPF;
 }
 
+/* madeira-bcd: hlsl fail dump (tools/patch-wine-vkd3d-hlsl-fail-dump.py, night round 2026-11-11, S.T.A.L.K.E.R. Clear Sky): with
+ * env.MADEIRA_HLSL_FAIL_DUMP = 1 a compile that FAILED writes the compiler's text and the preprocessed source (the text the parser reads, so the
+ * line numbers are the ones the error lines cite) to stderr: 3 compiles a process, 800 lines and 64 KB each. Off: nothing is read or run. */
+static void madeira_hlsl_fail_dump(const struct vkd3d_shader_compile_info *compile_info,
+        const struct vkd3d_shader_preprocess_info *preprocess_info, const char *profile, const char *entry_point,
+        unsigned int flags, const char *messages)
+{
+    static const struct vkd3d_shader_compile_option options[] =
+    {
+        {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_CURRENT},
+    };
+    static uint32_t dumps;
+    static int enabled = -1;
+    struct vkd3d_shader_preprocess_info preprocess = *preprocess_info;
+    struct vkd3d_shader_compile_info info = *compile_info;
+    struct vkd3d_shader_code code = {0};
+    const char *p, *end, *text;
+    char *preprocess_messages = NULL;
+    size_t len, left, advance, total = 0;
+    unsigned int line;
+    int ret;
+
+    if (enabled < 0)
+    {
+        const char *value = getenv("MADEIRA_HLSL_FAIL_DUMP");
+
+        enabled = value && value[0] == '1';
+    }
+    if (!enabled || vkd3d_atomic_increment_u32(&dumps) > 3)
+        return;
+
+    ERR("[hlsl-fail] profile=%s entry=%s flags=%#x bytes=%"PRIuPTR"\n", debugstr_a(profile), debugstr_a(entry_point), flags,
+            (uintptr_t)compile_info->source.size);
+    for (p = messages; p && *p; p = end ? end + 1 : p + strlen(p))
+    {
+        end = strchr(p, '\n');
+        len = end ? (size_t)(end - p) : strlen(p);
+        if (len)
+            ERR("[hlsl-fail] %.*s\n", (int)(len < 600 ? len : 600), p);
+    }
+
+    preprocess.next = NULL;
+    info.next = &preprocess;
+    info.target_type = VKD3D_SHADER_TARGET_NONE;
+    info.options = options;
+    info.option_count = ARRAY_SIZE(options);
+    if ((ret = vkd3d_shader_preprocess(&info, &code, &preprocess_messages)) < 0)
+    {
+        ERR("[hlsl-fail] the source could not be preprocessed (%d)\n", ret);
+        vkd3d_shader_free_messages(preprocess_messages);
+        return;
+    }
+    vkd3d_shader_free_messages(preprocess_messages);
+
+    text = code.code;
+    for (line = 1, p = text; p < text + code.size && line <= 800 && total < 65536; ++line)
+    {
+        left = (size_t)(text + code.size - p);
+        end = memchr(p, '\n', left);
+        len = end ? (size_t)(end - p) : left;
+        advance = end ? len + 1 : left;
+        if (len && p[len - 1] == '\r')
+            --len;
+        ERR("[hlsl-fail] %5u| %.*s\n", line, (int)(len < 600 ? len : 600), p);
+        total += len + 1;
+        p += advance;
+    }
+    if (p < text + code.size)
+        ERR("[hlsl-fail] ... the dump stops here (800 lines or 64 KB)\n");
+    vkd3d_shader_free_shader_code(&code);
+}
+
+/* madeira-bcd: hlsl sm1 texld fallback (tools/patch-wine-vkd3d-sm1-texld.py, build 1006, S.T.A.L.K.E.R. Clear Sky 11PC6B):
+ * retry the E7002 failure of ps_1_1..ps_1_3 or the texld source-count E7008 of ps_1_4 (ECJY1H).
+ * A failed ps_2_0 retry preserves the original error and diagnostics. */
+static int madeira_hlsl_sm1_texld_fallback(struct vkd3d_shader_compile_info *compile_info,
+        struct vkd3d_shader_hlsl_source_info *hlsl_info, const char *profile,
+        struct vkd3d_shader_code *byte_code, char **messages, int ret)
+{
+    static uint32_t reported;
+    struct vkd3d_shader_code retry_code = {0};
+    char *retry_messages = NULL;
+    const char *error_code, *diagnostic;
+    int retry_ret;
+
+    if (ret >= 0 || !profile || !messages || !*messages)
+        return ret;
+    if ((profile[0] != 'p' && profile[0] != 'P') || (profile[1] != 's' && profile[1] != 'S') ||
+            profile[2] != '_' || profile[3] != '1' || profile[4] != '_' ||
+            profile[5] < '1' || profile[5] > '4' || profile[6] != '\0')
+        return ret;
+    error_code = profile[5] == '4' ? "E7008" : "E7002";
+    diagnostic = profile[5] == '4'
+            ? "E7008: Invalid source parameter count 2 for instruction \"texld\" (0x11c); expected 1." : error_code;
+    if (!strstr(*messages, diagnostic) || !strstr(*messages, "\"texld\""))
+        return ret;
+
+    hlsl_info->profile = "ps_2_0";
+    retry_ret = vkd3d_shader_compile(compile_info, &retry_code, &retry_messages);
+    hlsl_info->profile = profile;
+    if (retry_ret < 0)
+    {
+        vkd3d_shader_free_messages(retry_messages);
+        vkd3d_shader_free_shader_code(&retry_code);
+        return ret;
+    }
+
+    vkd3d_shader_free_messages(*messages);
+    vkd3d_shader_free_shader_code(byte_code);
+    *byte_code = retry_code;
+    *messages = retry_messages;
+    if (vkd3d_atomic_increment_u32(&reported) <= 4)
+        ERR("[hlsl-sm1-fallback] madeira-bcd: profile %s failed with %s (texld); compiled as ps_2_0\n", profile, error_code);
+    return retry_ret;
+}
+
 HRESULT WINAPI D3DCompile2VKD3D(const void *data, SIZE_T data_size, const char *filename,
         const D3D_SHADER_MACRO *macros, ID3DInclude *include, const char *entry_point,
         const char *profile, UINT flags, UINT effect_flags, UINT secondary_flags,
@@ -401,7 +517,7 @@ HRESULT WINAPI D3DCompile2VKD3D(const void *data, SIZE_T data_size, const char *
     struct vkd3d_shader_compile_option options[8];
     struct vkd3d_shader_compile_info compile_info;
     struct vkd3d_shader_compile_option *option;
-    struct vkd3d_shader_code byte_code;
+    struct vkd3d_shader_code byte_code = {0};
     struct include_ctx ctx = {0};
     char *messages;
     HRESULT hr;
@@ -518,6 +634,10 @@ HRESULT WINAPI D3DCompile2VKD3D(const void *data, SIZE_T data_size, const char *
     }
 
     ret = vkd3d_shader_compile(&compile_info, &byte_code, &messages);
+    if (ret < 0) /* madeira-bcd: hlsl fail dump */
+        madeira_hlsl_fail_dump(&compile_info, &preprocess_info, profile, entry_point, flags, messages);
+    if (ret < 0) /* madeira-bcd: hlsl sm1 texld fallback */
+        ret = madeira_hlsl_sm1_texld_fallback(&compile_info, &hlsl_info, profile, &byte_code, &messages, ret);
 
     if (ctx.initial_dir)
         vkd3d_free(ctx.initial_dir);

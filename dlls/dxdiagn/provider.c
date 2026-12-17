@@ -22,6 +22,12 @@
 
 
 #define COBJMACROS
+/*
+ * Modified by BCD, 2026-11-05 (tools/patch-wine-dxdiagn-directshow.py): the DirectShow filters section stays
+ * empty when DirectShow's device enumerator is missing, instead of failing IDxDiagProvider::Initialize.
+ * Everything else in this file is as Wine's; this file stays under the license above.
+ */
+
 #include "dxdiag_private.h"
 #include "winver.h"
 #include "objidl.h"
@@ -1726,6 +1732,8 @@ cleanup:
     return hr;
 }
 
+static const char madeira_dxdiagn_marker[] __attribute__((used)) = "dxdiagn-directshow-v1 madeira-bcd";
+
 static HRESULT build_directshowfilters_tree(IDxDiagContainerImpl_Container *node)
 {
     HRESULT hr;
@@ -1738,7 +1746,11 @@ static HRESULT build_directshowfilters_tree(IDxDiagContainerImpl_Container *node
     hr = CoCreateInstance(&CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER,
                           &IID_ICreateDevEnum, (void **)&pCreateDevEnum);
     if (FAILED(hr))
-        return hr;
+    {
+        ERR("[dxdiagn] madeira-bcd: no DirectShow device enumerator (%#lx); the DirectShow filters section stays empty (%s)\n",
+            hr, madeira_dxdiagn_marker);
+        return S_OK;
+    }
 
     hr = ICreateDevEnum_CreateClassEnumerator(pCreateDevEnum, &CLSID_ActiveMovieCategories, &pEmCat, 0);
     if (hr != S_OK)
@@ -1843,6 +1855,11 @@ static HRESULT build_directshowfilters_tree(IDxDiagContainerImpl_Container *node
 cleanup:
     if (pEmCat) IEnumMoniker_Release(pEmCat);
     ICreateDevEnum_Release(pCreateDevEnum);
+    if (FAILED(hr))
+    {
+        ERR("[dxdiagn] madeira-bcd: DirectShow filter enumeration failed (%#lx); the section keeps what it found\n", hr);
+        return S_OK;
+    }
     return hr;
 }
 

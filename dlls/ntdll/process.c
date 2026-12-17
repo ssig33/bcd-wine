@@ -165,10 +165,14 @@ NTSTATUS WINAPI RtlWow64IsWowGuestMachineSupported( USHORT machine, BOOLEAN *sup
 
 #ifdef _WIN64
 
-/**********************************************************************
- *           RtlWow64GetCpuAreaInfo  (NTDLL.@)
- */
-NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved, WOW64_CPU_AREA_INFO *info )
+WINE_DEFAULT_DEBUG_CHANNEL(process);
+
+/* BCD 2026-12-16. FEX asks for the base i386 context on every WoW64
+ * transition. Its address does not depend on XSTATE. Probing the extended
+ * length would read the fixed shared-data address, which takes a fault
+ * on iOS. Keep the full layout for both public extended queries. */
+static NTSTATUS get_wow64_cpu_area( WOW64_CPURESERVED *cpu, WOW64_CPU_AREA_INFO *info,
+                                    BOOL base_only )
 {
     static const struct { ULONG machine, align, size, offset, flag; } data[] =
     {
@@ -187,17 +191,28 @@ NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved, 
 #define ALIGN(ptr,align) ((void *)(((ULONG_PTR)(ptr) + (align) - 1) & ~((ULONG_PTR)(align) - 1)))
         if (data[i].machine != cpu->Machine) continue;
         info->Context = ALIGN( cpu + 1, data[i].align );
+        info->Machine = data[i].machine;
+        if (base_only && data[i].machine == IMAGE_FILE_MACHINE_I386) return STATUS_SUCCESS;
         if (RtlGetExtendedContextLength( data[i].flag, &ext_size )) ext_size = data[i].size;
         info->ContextEx = ALIGN( (char *)info->Context + ext_size, sizeof(void *) );
         info->ContextFlagsLocation = (char *)info->Context + data[i].offset;
         info->ContextFlag = data[i].flag;
         info->CpuReserved = cpu;
-        info->Machine = data[i].machine;
         info->CpuAreaEnd = (void **)info->ContextEx + 1;
         return STATUS_SUCCESS;
 #undef ALIGN
     }
+    TRACE( "bcd12-wow64-cpu-area unknown machine %#x\n", cpu->Machine );
     return STATUS_INVALID_PARAMETER;
+}
+
+
+/**********************************************************************
+ *           RtlWow64GetCpuAreaInfo  (NTDLL.@)
+ */
+NTSTATUS WINAPI RtlWow64GetCpuAreaInfo( WOW64_CPURESERVED *cpu, ULONG reserved, WOW64_CPU_AREA_INFO *info )
+{
+    return get_wow64_cpu_area( cpu, info, FALSE );
 }
 
 
@@ -209,7 +224,7 @@ NTSTATUS WINAPI RtlWow64GetCurrentCpuArea( USHORT *machine, void **context, void
     WOW64_CPU_AREA_INFO info;
     NTSTATUS status;
 
-    if (!(status = RtlWow64GetCpuAreaInfo( NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED], 0, &info )))
+    if (!(status = get_wow64_cpu_area( NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED], &info, !context_ex )))
     {
         if (machine) *machine = info.Machine;
         if (context) *context = info.Context;
@@ -466,13 +481,11 @@ BOOLEAN WINAPI RtlWow64RequestCrossProcessHeavyFlush( CROSS_PROCESS_WORK_HDR *li
     return TRUE;
 }
 
-
 /***********************************************************************
  *              RtlWow64SuspendThread (NTDLL.@)
  */
 NTSTATUS WINAPI RtlWow64SuspendThread( HANDLE thread, ULONG *count )
 {
-    /* FIXME: Use Wow64SuspendLocalThread when available */
     return NtSuspendThread( thread, count );
 }
 

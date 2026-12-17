@@ -22,18 +22,18 @@
  30 stub MAPIOpenFormMgr@8
  31 stdcall MAPIOpenLocalFormContainer(ptr) mapi32.MAPIOpenLocalFormContainer
  32 stdcall MAPIOpenLocalFormContainer@4(ptr) mapi32.MAPIOpenLocalFormContainer
- 33 stdcall ScInitMapiUtil@4(long) mapi32.ScInitMapiUtil
- 34 stdcall DeinitMapiUtil@0() mapi32.DeinitMapiUtil
+ 33 stdcall ScInitMapiUtil@4(long) mapi32.ScInitMapiUtil@4
+ 34 stdcall DeinitMapiUtil@0() mapi32.DeinitMapiUtil@0
  35 stub ScGenerateMuid@4
  36 stub HrAllocAdviseSink@12
- 41 stdcall WrapProgress@20(ptr ptr ptr ptr ptr) mapi32.WrapProgress
- 42 stdcall HrThisThreadAdviseSink@8(ptr ptr) mapi32.HrThisThreadAdviseSink
+ 41 stdcall WrapProgress@20(ptr ptr ptr ptr ptr) mapi32.WrapProgress@20
+ 42 stdcall HrThisThreadAdviseSink@8(ptr ptr) mapi32.HrThisThreadAdviseSink@8
  43 stub ScBinFromHexBounded@12
- 44 stdcall FBinFromHex@8(ptr ptr) mapi32.FBinFromHex
- 45 stdcall HexFromBin@12(ptr long ptr) mapi32.HexFromBin
+ 44 stdcall FBinFromHex@8(ptr ptr) mapi32.FBinFromHex@8
+ 45 stdcall HexFromBin@12(ptr long ptr) mapi32.HexFromBin@12
  46 stub BuildDisplayTable@40
- 47 stdcall SwapPlong@8(ptr long) mapi32.SwapPlong
- 48 stdcall SwapPword@8(ptr long) mapi32.SwapPword
+ 47 stdcall SwapPlong@8(ptr long) mapi32.SwapPlong@8
+ 48 stdcall SwapPword@8(ptr long) mapi32.SwapPword@8
  49 stub MAPIInitIdle@4
  50 stub MAPIDeinitIdle@0
  51 stub InstallFilterHook@4
@@ -41,46 +41,46 @@
  53 stub EnableIdleRoutine@8
  54 stub DeregisterIdleRoutine@4
  55 stub ChangeIdleRoutine@28
- 59 stdcall MAPIGetDefaultMalloc@0() mapi32.MAPIGetDefaultMalloc
- 60 stdcall CreateIProp@24(ptr ptr ptr ptr ptr ptr) mapi32.CreateIProp
+ 59 stdcall MAPIGetDefaultMalloc@0() mapi32.MAPIGetDefaultMalloc@0
+ 60 stdcall CreateIProp@24(ptr ptr ptr ptr ptr ptr) mapi32.CreateIProp@24
  61 stub CreateTable@36
- 62 stdcall MNLS_lstrlenW@4(wstr) mapi32.MNLS_lstrlenW
- 63 stdcall MNLS_lstrcmpW@8(wstr wstr) mapi32.MNLS_lstrcmpW
- 64 stdcall MNLS_lstrcpyW@8(ptr wstr) mapi32.MNLS_lstrcpyW
- 65 stdcall MNLS_CompareStringW@24(long wstr wstr) mapi32.MNLS_CompareStringW
+ 62 stdcall MNLS_lstrlenW@4(wstr) mapi32.MNLS_lstrlenW@4
+ 63 stdcall MNLS_lstrcmpW@8(wstr wstr) mapi32.MNLS_lstrcmpW@8
+ 64 stdcall MNLS_lstrcpyW@8(ptr wstr) mapi32.MNLS_lstrcpyW@8
+ 65 stdcall MNLS_CompareStringW@24(long wstr wstr) mapi32.MNLS_CompareStringW@24
  66 stdcall MNLS_MultiByteToWideChar@24(long long str long ptr long) kernel32.MultiByteToWideChar
  67 stdcall MNLS_WideCharToMultiByte@32(long long wstr long ptr long ptr ptr) kernel32.WideCharToMultiByte
  68 stdcall MNLS_IsBadStringPtrW@8(ptr long) kernel32.IsBadStringPtrW
- 72 stdcall FEqualNames@8(ptr ptr) mapi32.FEqualNames
+ 72 stdcall FEqualNames@8(ptr ptr) mapi32.FEqualNames@8
  73 stub WrapStoreEntryID@24
- 74 stdcall IsBadBoundedStringPtr@8(ptr long) mapi32.IsBadBoundedStringPtr
- 75 stdcall HrQueryAllRows@24(ptr ptr ptr ptr long ptr) mapi32.HrQueryAllRows
- 76 stdcall PropCopyMore@16(ptr ptr ptr ptr) mapi32.PropCopyMore
- 77 stdcall UlPropSize@4(ptr) mapi32.UlPropSize
- 78 stdcall FPropContainsProp@12(ptr ptr long) mapi32.FPropContainsProp
- 79 stdcall FPropCompareProp@12(ptr long ptr) mapi32.FPropCompareProp
- 80 stdcall LPropCompareProp@8(ptr ptr) mapi32.LPropCompareProp
+ 74 stdcall IsBadBoundedStringPtr@8(ptr long) mapi32.IsBadBoundedStringPtr@8
+ 75 stdcall HrQueryAllRows@24(ptr ptr ptr ptr long ptr) mapi32.HrQueryAllRows@24
+ 76 stdcall PropCopyMore@16(ptr ptr ptr ptr) mapi32.PropCopyMore@16
+ 77 stdcall UlPropSize@4(ptr) mapi32.UlPropSize@4
+ 78 stdcall FPropContainsProp@12(ptr ptr long) mapi32.FPropContainsProp@12
+ 79 stdcall FPropCompareProp@12(ptr long ptr) mapi32.FPropCompareProp@12
+ 80 stdcall LPropCompareProp@8(ptr ptr) mapi32.LPropCompareProp@8
  81 stub HrAddColumns@16
  82 stub HrAddColumnsEx@20
-121 stdcall -ret64 FtAddFt@16(int64 int64) mapi32.MAPI32_FtAddFt
+121 stdcall -ret64 FtAddFt@16(int64 int64) mapi32.FtAddFt@16
 122 stub FtAdcFt@20
-123 stdcall -ret64 FtSubFt@16(int64 int64) mapi32.MAPI32_FtSubFt
-124 stdcall -ret64 FtMulDw@12(long int64) mapi32.MAPI32_FtMulDw
-125 stdcall -ret64 FtMulDwDw@8(long long) mapi32.MAPI32_FtMulDwDw
-126 stdcall -ret64 FtNegFt@8(int64) mapi32.MAPI32_FtNegFt
+123 stdcall -ret64 FtSubFt@16(int64 int64) mapi32.FtSubFt@16
+124 stdcall -ret64 FtMulDw@12(long int64) mapi32.FtMulDw@12
+125 stdcall -ret64 FtMulDwDw@8(long long) mapi32.FtMulDwDw@8
+126 stdcall -ret64 FtNegFt@8(int64) mapi32.FtNegFt@8
 127 stub FtDivFtBogus@20
-128 stdcall UlAddRef@4(ptr) mapi32.UlAddRef
-129 stdcall UlRelease@4(ptr) mapi32.UlRelease
+128 stdcall UlAddRef@4(ptr) mapi32.UlAddRef@4
+129 stdcall UlRelease@4(ptr) mapi32.UlRelease@4
 130 stdcall SzFindCh@8(str long) shlwapi.StrChrA
 131 stdcall SzFindLastCh@8(str str long) shlwapi.StrRChrA
 132 stdcall SzFindSz@8(str str) shlwapi.StrStrA
-133 stdcall UFromSz@4(str) mapi32.UFromSz
-135 stdcall HrGetOneProp@12(ptr long ptr) mapi32.HrGetOneProp
-136 stdcall HrSetOneProp@8(ptr ptr) mapi32.HrSetOneProp
-137 stdcall FPropExists@8(ptr long) mapi32.FPropExists
-138 stdcall PpropFindProp@12(ptr long long) mapi32.PpropFindProp
-139 stdcall FreePadrlist@4(ptr) mapi32.FreePadrlist
-140 stdcall FreeProws@4(ptr) mapi32.FreeProws
+133 stdcall UFromSz@4(str) mapi32.UFromSz@4
+135 stdcall HrGetOneProp@12(ptr long ptr) mapi32.HrGetOneProp@12
+136 stdcall HrSetOneProp@8(ptr ptr) mapi32.HrSetOneProp@8
+137 stdcall FPropExists@8(ptr long) mapi32.FPropExists@8
+138 stdcall PpropFindProp@12(ptr long long) mapi32.PpropFindProp@12
+139 stdcall FreePadrlist@4(ptr) mapi32.FreePadrlist@4
+140 stdcall FreeProws@4(ptr) mapi32.FreeProws@4
 141 stub HrSzFromEntryID@12
 142 stub HrEntryIDFromSz@12
 143 stub HrComposeEID@28
@@ -95,7 +95,7 @@
 152 stub OpenTnefStreamEx
 153 stub GetTnefStreamCodepage@12
 154 stub GetTnefStreamCodepage
-155 stdcall UlFromSzHex@4(ptr) mapi32.UlFromSzHex
+155 stdcall UlFromSzHex@4(ptr) mapi32.UlFromSzHex@4
 156 stub UNKOBJ_ScAllocate@12
 157 stub UNKOBJ_ScAllocateMore@16
 158 stub UNKOBJ_Free@8
@@ -107,19 +107,19 @@
 164 stub ScCountNotifications@12
 165 stub ScCopyNotifications@16
 166 stub ScRelocNotifications@20
-170 stdcall ScCountProps@12(long ptr ptr) mapi32.ScCountProps
-171 stdcall ScCopyProps@16(long ptr ptr ptr) mapi32.ScCopyProps
-172 stdcall ScRelocProps@20(long ptr ptr ptr ptr) mapi32.ScRelocProps
-173 stdcall LpValFindProp@12(long long ptr) mapi32.LpValFindProp
-174 stdcall ScDupPropset@16(long ptr ptr ptr) mapi32.ScDupPropset
-175 stdcall FBadRglpszA@8(ptr long) mapi32.FBadRglpszA
-176 stdcall FBadRglpszW@8(ptr long) mapi32.FBadRglpszW
-177 stdcall FBadRowSet@4(ptr) mapi32.FBadRowSet
+170 stdcall ScCountProps@12(long ptr ptr) mapi32.ScCountProps@12
+171 stdcall ScCopyProps@16(long ptr ptr ptr) mapi32.ScCopyProps@16
+172 stdcall ScRelocProps@20(long ptr ptr ptr ptr) mapi32.ScRelocProps@20
+173 stdcall LpValFindProp@12(long long ptr) mapi32.LpValFindProp@12
+174 stdcall ScDupPropset@16(long ptr ptr ptr) mapi32.ScDupPropset@16
+175 stdcall FBadRglpszA@8(ptr long) mapi32.FBadRglpszA@8
+176 stdcall FBadRglpszW@8(ptr long) mapi32.FBadRglpszW@8
+177 stdcall FBadRowSet@4(ptr) mapi32.FBadRowSet@4
 178 stub FBadRglpNameID@8
-179 stdcall FBadPropTag@4(long) mapi32.FBadPropTag
-180 stdcall FBadRow@4(ptr) mapi32.FBadRow
-181 stdcall FBadProp@4(ptr) mapi32.FBadProp
-182 stdcall FBadColumnSet@4(ptr) mapi32.FBadColumnSet
+179 stdcall FBadPropTag@4(long) mapi32.FBadPropTag@4
+180 stdcall FBadRow@4(ptr) mapi32.FBadRow@4
+181 stdcall FBadProp@4(ptr) mapi32.FBadProp@4
+182 stdcall FBadColumnSet@4(ptr) mapi32.FBadColumnSet@4
 183 stub RTFSync@12
 184 stub RTFSync
 185 stub WrapCompressedRTFStream@12
@@ -127,7 +127,7 @@
 187 stub __ValidateParameters@8
 188 stub __CPPValidateParameters@8
 189 stub FBadSortOrderSet@4
-190 stdcall FBadEntryList@4(ptr) mapi32.FBadEntryList
+190 stdcall FBadEntryList@4(ptr) mapi32.FBadEntryList@4
 191 stub FBadRestriction@4
 192 stub ScUNCFromLocalPath@12
 193 stub ScLocalPathFromUNC@12
@@ -144,7 +144,7 @@
 204 stub EncodeID@12
 205 stub FDecodeID@12
 206 stub CchOfEncoding@4
-207 stdcall CbOfEncoded@4(ptr) mapi32.CbOfEncoded
+207 stdcall CbOfEncoded@4(ptr) mapi32.CbOfEncoded@4
 208 stdcall MAPISendDocuments(ptr ptr ptr ptr long) mapi32.MAPISendDocuments
 209 stdcall MAPILogon(long ptr ptr long long ptr) mapi32.MAPILogon
 210 stdcall MAPILogoff(long long long long) mapi32.MAPILogoff

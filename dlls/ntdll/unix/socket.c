@@ -25,11 +25,11 @@
 #include "config.h"
 #include <assert.h>
 #include <errno.h>
-#include <stdint.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <time.h>   /* ml591: CLOCK_MONOTONIC for the per-socket TLS timeline */
 #ifdef HAVE_IFADDRS_H
 # include <ifaddrs.h>
 #endif
@@ -42,9 +42,6 @@
 #endif
 #ifdef HAVE_NETINET_TCP_H
 # include <netinet/tcp.h>
-#endif
-#ifdef HAVE_NETINET_UDP_H
-# include <netinet/udp.h>
 #endif
 
 #ifdef HAVE_NETIPX_IPX_H
@@ -98,6 +95,66 @@ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
 
 #define u64_to_user_ptr(u) ((void *)(uintptr_t)(u))
 
+#ifdef WINE_IOS
+/* iOS-Madeira, WoW64 guest window (see dlls/wow64/wow64_private.h).
+ *
+ * Every pointer a 32-bit program puts inside an AFD request (the WSABUF array
+ * of a send/recv, the sockaddr, the control block, the flags word, the
+ * TransmitFile head/tail buffers) is a GUEST address; the unix side always
+ * dereferences HOST addresses.  On classic WoW64 the two are the same number,
+ * so upstream simply truncates the 64-bit field -- which here yields a bare
+ * 32-bit value with the guest window base missing (a 32-bit program's first
+ * winsock send faulted in sock_ioctl_send reading its WSABUF array).
+ *
+ * The guest base of the calling thread's pseudo-process (0 for every 64-bit
+ * process) is the exact per-process predicate; in_wow64_call() is not, as
+ * wow_peb is a session global here.  With a base of 0 both helpers are
+ * exactly upstream's (in_wow64_call() and a plain cast).  NULL stays NULL. */
+static inline BOOL afd_is_wow64_caller(void)
+{
+    if (!ios_wow_base) return in_wow64_call();
+    return ios_wow_host_base() != 0;
+}
+
+static inline void *afd_guest_ptr( ULONG64 addr )
+{
+    ULONG_PTR base;
+
+    if (!addr) return NULL;
+    if (!(base = ios_wow_host_base())) return u64_to_user_ptr( addr );
+    return (void *)(base + (ULONG_PTR)(ULONG)addr);
+}
+
+/* IOCTL_AFD_GET_EVENTS carries the event to reset as a HANDLE in the
+ * InputBuffer argument (Windows' convention; ws2_32's WSAEnumNetworkEvents
+ * passes it that way, with an input size of 0).  The WoW64 thunk converts
+ * every buffer argument as a guest address, so a 32-bit caller's handle
+ * arrives as B + handle, which the server rejects as an invalid handle
+ * (winsock then reports WSAENOTSOCK for a valid socket).  Undo the window
+ * offset for that one argument; only a caller with a guest window is
+ * affected.  MADEIRA_AFD_EVENT_HANDLE=0 keeps the converted value. */
+static HANDLE afd_event_handle_arg( void *in_buffer )
+{
+    static int enabled = -1;
+    ULONG_PTR base = ios_wow_host_base(), value = (ULONG_PTR)in_buffer;
+    int mode;
+
+    if (!base || !value) return in_buffer;
+    if ((mode = __atomic_load_n( &enabled, __ATOMIC_RELAXED )) < 0)
+    {
+        const char *env = getenv( "MADEIRA_AFD_EVENT_HANDLE" );
+        mode = !(env && env[0] == '0');
+        __atomic_store_n( &enabled, mode, __ATOMIC_RELAXED );
+    }
+    if (mode && value > base && value - base <= 0xffffffffu)
+        return LongToHandle( (LONG)(ULONG)(value - base) );
+    return in_buffer;
+}
+#else
+#define afd_is_wow64_caller()   in_wow64_call()
+static inline void *afd_guest_ptr( ULONG64 addr ) { return u64_to_user_ptr( addr ); }
+#endif
+
 union unix_sockaddr
 {
     struct sockaddr addr;
@@ -114,7 +171,6 @@ union unix_sockaddr
 struct async_recv_ioctl
 {
     struct async_fileio io;
-    HANDLE handle;
     void *control;
     struct WS_sockaddr *addr;
     int *addr_len;
@@ -122,20 +178,12 @@ struct async_recv_ioctl
     int unix_flags;
     unsigned int count;
     BOOL icmp_over_dgram;
-    unsigned int ctrlrecv_options;
     struct iovec iov[1];
 };
 
 struct async_send_ioctl
 {
     struct async_fileio io;
-    HANDLE handle;
-    struct
-    {
-        unsigned int len;
-        char buf[512];
-    }
-    control;
     const struct WS_sockaddr *addr;
     int addr_len;
     int unix_flags;
@@ -149,8 +197,7 @@ struct async_send_ioctl
 struct async_transmit_ioctl
 {
     struct async_fileio io;
-    HANDLE handle;              /* socket handle */
-    HANDLE file;                /* file to transmit */
+    HANDLE file;
     char *buffer;
     unsigned int buffer_size;   /* allocated size of buffer */
     unsigned int read_len;      /* amount of valid data currently in the buffer */
@@ -383,7 +430,7 @@ static int sockaddr_from_unix( const union unix_sockaddr *uaddr, struct WS_socka
     }
 }
 
-static WSACMSGHDR *fill_win_control_message( int level, int type, WSACMSGHDR *current, ULONG *maxsize, void *data, int len )
+static WSACMSGHDR *fill_control_message( int level, int type, WSACMSGHDR *current, ULONG *maxsize, void *data, int len )
 {
     ULONG msgsize = sizeof(WSACMSGHDR) + WSA_CMSG_ALIGN(len);
     char *ptr = (char *) current + sizeof(WSACMSGHDR);
@@ -398,7 +445,7 @@ static WSACMSGHDR *fill_win_control_message( int level, int type, WSACMSGHDR *cu
     return (WSACMSGHDR *)(ptr + WSA_CMSG_ALIGN(len));
 }
 
-static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, unsigned int ctrlrecv_options)
+static int convert_control_headers(struct msghdr *hdr, WSABUF *control)
 {
     WSACMSGHDR *cmsg_win = (WSACMSGHDR *)control->buf, *ptr;
     ULONG ctlsize = control->len;
@@ -420,8 +467,8 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 
                         memcpy( &data_win.ipi_addr, &data_unix->ipi_addr.s_addr, 4 ); /* 4 bytes = 32 address bits */
                         data_win.ipi_ifindex = data_unix->ipi_ifindex;
-                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
-                                                       (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
+                                                    (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -433,8 +480,8 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 
                         memcpy( &data_win.ipi_addr, &addr_unix->s_addr, 4 ); /* 4 bytes = 32 address bits */
                         data_win.ipi_ifindex = 0; /* FIXME */
-                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
-                                                        (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_PKTINFO, ptr, &ctlsize,
+                                                    (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -444,19 +491,9 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
                     case IP_TOS:
                     {
                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_TOS)
-                        {
-                            ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
-                                                            &tos, sizeof(INT) );
-                            if (!ptr) goto error;
-                        }
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
-                        {
-                            tos &= 3;
-                            ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_ECN, ptr, &ctlsize,
-                                                            &tos, sizeof(INT) );
-                            if (!ptr) goto error;
-                        }
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TOS, ptr, &ctlsize,
+                                                    &tos, sizeof(INT) );
+                        if (!ptr) goto error;
                         break;
                     }
 #endif /* IP_TOS */
@@ -464,8 +501,8 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 #if defined(IP_TTL)
                     case IP_TTL:
                     {
-                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
-                                                        CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        ptr = fill_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
+                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -483,8 +520,8 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 #if defined(IPV6_HOPLIMIT)
                     case IPV6_HOPLIMIT:
                     {
-                        ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_HOPLIMIT, ptr, &ctlsize,
-                                                        CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_HOPLIMIT, ptr, &ctlsize,
+                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -498,8 +535,8 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 
                         memcpy(&data_win.ipi6_addr, &data_unix->ipi6_addr.s6_addr, 16);
                         data_win.ipi6_ifindex = data_unix->ipi6_ifindex;
-                        ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_PKTINFO, ptr, &ctlsize,
-                                                       (void *)&data_win, sizeof(data_win) );
+                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_PKTINFO, ptr, &ctlsize,
+                                                    (void *)&data_win, sizeof(data_win) );
                         if (!ptr) goto error;
                         break;
                     }
@@ -508,20 +545,9 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
 #if defined(IPV6_TCLASS)
                     case IPV6_TCLASS:
                     {
-                        INT tclass = *(unsigned char *)CMSG_DATA(cmsg_unix);
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_TCLASS)
-                        {
-                            ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_TCLASS, ptr, &ctlsize,
-                                                            &tclass, sizeof(INT) );
-                            if (!ptr) goto error;
-                        }
-                        if (ctrlrecv_options & SERVER_SOCKET_RECV_ECN)
-                        {
-                            tclass &= 3;
-                            ptr = fill_win_control_message( WS_IPPROTO_IPV6, WS_IPV6_ECN, ptr, &ctlsize,
-                                                            &tclass, sizeof(INT) );
-                            if (!ptr) goto error;
-                        }
+                        ptr = fill_control_message( WS_IPPROTO_IPV6, WS_IPV6_TCLASS, ptr, &ctlsize,
+                                                    CMSG_DATA(cmsg_unix), sizeof(INT) );
+                        if (!ptr) goto error;
                         break;
                     }
 #endif /* IPV6_TCLASS */
@@ -546,88 +572,6 @@ error:
     return 0;
 }
 
-static NTSTATUS convert_win_control_message( int sock_fd, struct msghdr *hdr, struct cmsghdr **cmsg, int win_level,
-                                             int win_type, ULONG *maxsize, void *data, int len )
-{
-    struct cmsghdr *current = *cmsg;
-    ULONG msgsize;
-
-    TRACE( "message level %d, type %d.\n", win_level, win_type );
-
-#if defined(UDP_SEGMENT)
-    if (win_level == WS_IPPROTO_UDP && win_type == WS_UDP_SEND_MSG_SIZE)
-    {
-        DWORD seg_size;
-
-        if (len != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
-        if ((seg_size = *(DWORD *)data) >= 65536) return STATUS_INVALID_PARAMETER;
-        msgsize = CMSG_SPACE(sizeof(uint16_t));
-        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
-        current->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        current->cmsg_level = IPPROTO_UDP;
-        current->cmsg_type = UDP_SEGMENT;
-        *(uint16_t *)(CMSG_DATA(current)) = seg_size;
-    }
-    else
-#endif
-#if defined(IP_TOS)
-    if (win_level == WS_IPPROTO_IP && win_type == WS_IP_ECN)
-    {
-        socklen_t len;
-        int ecn, tos;
-
-        len = sizeof(tos);
-        if (getsockopt( sock_fd, IPPROTO_IP, IP_TOS, &tos, &len ))
-        {
-            ERR( "getsockopt: %s\n", strerror( errno ) );
-            tos = 0;
-        }
-        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
-        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
-        msgsize = CMSG_SPACE(sizeof(int));
-        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
-        current->cmsg_len = CMSG_LEN(sizeof(int));
-        current->cmsg_level = IPPROTO_IP;
-        current->cmsg_type = IP_TOS;
-        *(int *)(CMSG_DATA(current)) = (tos & ~3) | ecn;
-    }
-    else
-#endif
-#if defined(IPV6_TCLASS)
-    if (win_level == WS_IPPROTO_IPV6 && win_type == WS_IPV6_ECN)
-    {
-        socklen_t len;
-        int ecn, tclass;
-
-        len = sizeof(tclass);
-        if (getsockopt( sock_fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, &len ))
-        {
-            ERR( "getsockopt: %s\n", strerror( errno ) );
-            tclass = 0;
-        }
-        if (len != sizeof(int)) return STATUS_INVALID_PARAMETER;
-        if ((ecn = *(int *)data) >= 3) return STATUS_INVALID_PARAMETER;
-        msgsize = CMSG_SPACE(sizeof(int));
-        if (msgsize > *maxsize) return STATUS_ACCESS_VIOLATION;
-        current->cmsg_len = CMSG_LEN(sizeof(int));
-        current->cmsg_level = IPPROTO_IPV6;
-        current->cmsg_type = IPV6_TCLASS;
-        *(int *)(CMSG_DATA(current)) = (tclass & ~3) | ecn;
-    }
-    else
-#endif
-    {
-        WARN( "message level %d, type %d is not implemented.\n", win_level, win_type );
-        /* Don't fail on unrecognized messages even if Windows does, or the things which can work
-         * without will be failing until all of them are supported. */
-        return STATUS_SUCCESS;
-    }
-
-    *maxsize -= msgsize;
-    if (!(*cmsg = CMSG_NXTHDR(hdr, current))) return STATUS_ACCESS_VIOLATION;
-    return STATUS_SUCCESS;
-}
-
 struct cmsghdr_32
 {
     ULONG cmsg_len;
@@ -645,7 +589,7 @@ static size_t cmsg_align_32( size_t len )
  * true for all messages */
 static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_32 *control32 )
 {
-    char *const buf32 = ULongToPtr(control32->buf);
+    char *const buf32 = afd_guest_ptr(control32->buf);
     const ULONG max_len = control32->len;
     const char *ptr64 = control64->buf;
     char *ptr32 = buf32;
@@ -654,25 +598,24 @@ static int wow64_translate_control( const WSABUF *control64, struct afd_wsabuf_3
     {
         struct cmsghdr_32 *cmsg32 = (struct cmsghdr_32 *)ptr32;
         const WSACMSGHDR *cmsg64 = (const WSACMSGHDR *)ptr64;
-        ULONG cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
 
-        if (ptr32 + cmsg_align_32( cmsg_len ) > buf32 + max_len)
+        if (ptr32 + sizeof(*cmsg32) + cmsg_align_32( cmsg64->cmsg_len ) > buf32 + max_len)
         {
             control32->len = 0;
             return 0;
         }
 
-        cmsg32->cmsg_len = cmsg_len;
+        cmsg32->cmsg_len = cmsg64->cmsg_len - sizeof(*cmsg64) + sizeof(*cmsg32);
         cmsg32->cmsg_level = cmsg64->cmsg_level;
         cmsg32->cmsg_type = cmsg64->cmsg_type;
-        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg_len - cmsg_align_32( sizeof(*cmsg32) ));
+        memcpy( cmsg32 + 1, cmsg64 + 1, cmsg64->cmsg_len );
 
         ptr64 += WSA_CMSG_ALIGN( cmsg64->cmsg_len );
         ptr32 += cmsg_align_32( cmsg32->cmsg_len );
     }
 
     control32->len = ptr32 - buf32;
-    TRACE("-> %d\n", control32->len);
+    FIXME("-> %d\n", control32->len);
     return 1;
 }
 
@@ -901,6 +844,441 @@ static ssize_t fixup_icmp_over_dgram( struct msghdr *hdr, union unix_sockaddr *u
     return recv_len;
 }
 
+#ifdef __APPLE__
+/* iOS-Madeira ml464 [sock-big] (#78): steamui's login boot died on
+ * "ChunkLoadError: missing steamloopback.host/libraries/libraries~....js" —
+ * a 1.99MB file that EXISTS on disk, served by steam.exe's loopback HTTP
+ * server, while a 678KB file served fine seconds earlier. Prime suspect is a
+ * large-transfer failure somewhere in this layer. Trace every TCP socket's
+ * cumulative send/recv bytes (milestone log at 128KB, then every 512KB, with
+ * the peer port to identify the HTTP server's socket) plus every hard error.
+ * A transfer that STOPS at a byte count without an error implicates the
+ * file-read side of TransmitFile instead; an errno names the socket layer.
+ * Racy counters are acceptable — fixed array, no pointers, probe-only. */
+/* iOS-Madeira ml578: TRACE THE FIRST BYTES ON EXTERNAL TCP SOCKETS.
+ *
+ * State of the hunt: the Shenzhen network is EXONERATED — from the same phone,
+ * Safari got 91 CM endpoints from the directory API, loaded /cmping/ on 443, and
+ * got a real 403 from cmp1-tyo3:27019 (so TCP+TLS+HTTP all complete on the odd CM
+ * ports too). Our own probe shows CM TCP connects genuinely complete
+ * (getpeername succeeds). Yet every PingWebSocketCM fails.
+ *
+ * The poll-cache theory is dead (0 stale in 18.4M classifications), but that only
+ * exonerated fd CLASSIFICATION — not readiness-mask translation, wake delivery,
+ * or async completion. And the single [schannel-ios] gnutls handshake is NOT a
+ * measure of Steam's TLS: steamclient64.dll carries Valve's own statically-linked
+ * OpenSSL, so its CM handshakes never touch Wine's SChannel at all. Counting
+ * record types on the wire is the only reliable way to see them. (Both points
+ * from Sol; the gnutls misreading was mine.)
+ *
+ * Five bytes is all we take — enough to classify a TLS record, not enough to log
+ * anything sensitive:
+ *     16 03 xx = handshake    15 03 xx = alert    17 03 xx = application data
+ *
+ * Per-socket budget, not one global counter: a chatty local socket must not be
+ * able to starve the CM sockets, which is the trap that has invalidated three
+ * probes in this investigation already. Loopback is skipped so the steamloopback
+ * traffic cannot drown the census. */
+/* iOS-Madeira ml591: PER-SOCKET TLS TIMELINE — the timing half of the CM hunt.
+ *
+ * ml590 settled the PHASE question: on every CM socket we caught, the handshake ran
+ * to completion (ClientHello -> server flight -> CCS+Finished -> encrypted
+ * post-handshake records) and Steam then sent NOTHING — no WebSocket Upgrade. What
+ * it could NOT answer is WHEN, because ios_sock_wire above has no clock. It also
+ * cannot simply be extended: it calls getpeername() before EVERY send/recv and
+ * dprintf()s inline, on a path whose entire CM ping budget is 1000 ms. Instrumenting
+ * per event is how you manufacture the timeout you are trying to measure — which is
+ * exactly why ml579 gated it off.
+ *
+ * So here every milestone is a STORE, never I/O, and getpeername() runs once per
+ * connection rather than per call. One summary line is emitted only when the socket's
+ * fate is already decided: fd reuse (abandoned), an Upgrade actually going out, or a
+ * stale sweep so a socket that closes and is never reused still reports.
+ *
+ * Reading it: `flight->fin` is the milestone that matters. first-recv only marks when
+ * ServerHello arrived; the flight->fin gap is where certificate verification and the
+ * client's own crypto run, which is the work we suspect blows the budget. (Sol's
+ * point, and the reason a first-send/first-recv-only probe would have proved nothing.)
+ *   total well under 1000ms, no post  => healthy session Steam abandoned => client state
+ *   total at/over 1000ms              => deadline expiry => hunt local crypto/JIT cost
+ *
+ * Caveat kept from ml590: TLS 1.3 puts EncryptedExtensions/Certificate/
+ * CertificateVerify/Finished/NewSessionTicket ALL under record type 0x17, so the tail
+ * read is "post-handshake", not provably application data. */
+#define IOS_TL_SLOTS 128
+struct ios_tl_ent
+{
+    int                fd;          /* <=0 = free slot */
+    unsigned short     port;
+    unsigned int       gen;
+    unsigned long long t0, t_ch, t_flight, t_fin, t_tail, t_post, t_last;
+    unsigned int       n_send, n_recv, alerts;
+    unsigned long      b_send, b_recv;
+    int                post_len;
+    unsigned char      post5[5];
+};
+static struct ios_tl_ent ios_tl_tab[IOS_TL_SLOTS];
+static unsigned int ios_tl_gen;
+
+static unsigned long long ios_tl_now(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+/* milestone delta in ms, or -1 when either end never happened */
+static double ios_tl_d( unsigned long long a, unsigned long long b )
+{
+    return (a && b && b >= a) ? (double)(b - a) / 1e6 : -1.0;
+}
+
+static void ios_tl_flush( struct ios_tl_ent *e, const char *fate )
+{
+    char post[32];
+
+    if (e->fd <= 0) return;
+    if (e->t_post)
+        snprintf( post, sizeof(post), "%d:%02x %02x", e->post_len, e->post5[0], e->post5[1] );
+    else
+        strcpy( post, "NONE" );
+
+    dprintf( 2, "[sock-tl] fd=%d gen=%u port=%u open->CH=%.1f CH->flight=%.1f "
+                "flight->fin=%.1f fin->tail=%.1f tail->post=%.1f total=%.1fms "
+                "tx=%u/%luB rx=%u/%luB alerts=%u post=%s fate=%s rev=ml591\n",
+             e->fd, e->gen, e->port,
+             ios_tl_d( e->t0, e->t_ch ), ios_tl_d( e->t_ch, e->t_flight ),
+             ios_tl_d( e->t_flight, e->t_fin ), ios_tl_d( e->t_fin, e->t_tail ),
+             ios_tl_d( e->t_tail, e->t_post ), ios_tl_d( e->t0, e->t_last ),
+             e->n_send, e->b_send, e->n_recv, e->b_recv, e->alerts, post, fate );
+    e->fd = -1;
+}
+
+static void ios_sock_tl( int fd, int is_send, const void *buf, long ret_bytes, int err )
+{
+    const unsigned char *b = (const unsigned char *)buf;
+    unsigned char rec = (ret_bytes >= 3 && b) ? b[0] : 0;
+    struct ios_tl_ent *e = NULL;
+    unsigned long long now;
+    int i, freeslot = -1;
+
+    if (fd <= 0 || err || ret_bytes <= 0) return;   /* errors carry no wire bytes */
+    now = ios_tl_now();
+
+    for (i = 0; i < IOS_TL_SLOTS; i++)
+    {
+        if (ios_tl_tab[i].fd == fd) { e = &ios_tl_tab[i]; break; }
+        if (ios_tl_tab[i].fd <= 0 && freeslot < 0) freeslot = i;
+    }
+
+    /* Retire the old timeline when the fd number has been recycled onto a new
+     * connection. ml591 shipped this test as "a fresh ClientHello arrived", which
+     * MISSED every reuse by a non-TLS protocol: fd 1628's CM entry silently
+     * absorbed a later port-80 connection and reported rx=26/133465B for what
+     * should have been one ~4KB handshake, making its timings worthless. (Caught
+     * by Sol.) A recycled fd always involves a fresh connect, so any gap since the
+     * last event is the cheap, protocol-agnostic place to re-check identity —
+     * bursts within a single connection skip the syscall entirely. */
+    if (e && (rec == 0x16 || now - e->t_last > 20000000ull))
+    {
+        struct sockaddr_storage pa2;
+        socklen_t pl2 = sizeof(pa2);
+        unsigned short now_port = 0;
+
+        if (!getpeername( fd, (struct sockaddr *)&pa2, &pl2 ))
+        {
+            if (pa2.ss_family == AF_INET) now_port = ntohs( ((const struct sockaddr_in *)&pa2)->sin_port );
+            else if (pa2.ss_family == AF_INET6) now_port = ntohs( ((const struct sockaddr_in6 *)&pa2)->sin6_port );
+        }
+        if (now_port != e->port || (is_send && rec == 0x16 && e->t_ch))
+        {
+            freeslot = (int)(e - ios_tl_tab);
+            ios_tl_flush( e, "abandoned" );
+            e = NULL;
+        }
+    }
+
+    if (!e)
+    {
+        struct sockaddr_storage pa;
+        socklen_t pl = sizeof(pa);
+        unsigned short port = 0;
+
+        if (getpeername( fd, (struct sockaddr *)&pa, &pl ) != 0) return;  /* not connected */
+        if (pa.ss_family == AF_INET)
+        {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)&pa;
+            if ((ntohl( s4->sin_addr.s_addr ) >> 24) == 127) return;      /* loopback */
+            port = ntohs( s4->sin_port );
+        }
+        else if (pa.ss_family == AF_INET6) port = ntohs( ((const struct sockaddr_in6 *)&pa)->sin6_port );
+        else return;
+
+        /* Sweep on creation instead of running a timer: a socket that is closed and
+         * never reused would otherwise never report its timeline. */
+        for (i = 0; i < IOS_TL_SLOTS; i++)
+            if (ios_tl_tab[i].fd > 0 && now - ios_tl_tab[i].t_last > 5000000000ull)
+            {
+                ios_tl_flush( &ios_tl_tab[i], "idle" );
+                if (freeslot < 0) freeslot = i;
+            }
+        if (freeslot < 0) return;                                        /* table full */
+        e = &ios_tl_tab[freeslot];
+        memset( e, 0, sizeof(*e) );
+        e->fd = fd; e->port = port; e->gen = ++ios_tl_gen; e->t0 = now;
+    }
+
+    e->t_last = now;
+    if (is_send) { e->n_send++; e->b_send += (unsigned long)ret_bytes; }
+    else         { e->n_recv++; e->b_recv += (unsigned long)ret_bytes; }
+    if (rec == 0x15) e->alerts++;
+
+    if (is_send)
+    {
+        if (rec == 0x16 && !e->t_ch) e->t_ch = now;
+        else if (rec == 0x14 && !e->t_fin) e->t_fin = now;
+        else if (e->t_tail && !e->t_post)
+        {
+            /* ANY client send after the handshake tail is the thing we have never
+             * seen: the WebSocket Upgrade. Fate decided — report immediately. */
+            e->t_post = now;
+            e->post_len = (int)ret_bytes;
+            if (b && ret_bytes >= 5) memcpy( e->post5, b, 5 );
+            ios_tl_flush( e, "upgrade-sent" );
+        }
+    }
+    else
+    {
+        if (rec == 0x16 && !e->t_flight) e->t_flight = now;
+        else if (rec == 0x17 && !e->t_tail) e->t_tail = now;
+    }
+}
+
+static void ios_sock_wire( int fd, int is_send, const void *buf, long ret_bytes, int err )
+{
+    static struct { int fd; unsigned short port; int n; int wouldblock; } tab[64];
+    static int used, announced;
+    int i, slot = -1;
+    struct sockaddr_storage pa;
+    socklen_t pl = sizeof(pa);
+    unsigned short port = 0;
+    const unsigned char *b = (const unsigned char *)buf;
+
+    /* ml579: OFF for the timing run. Each call costs a getpeername(), and this
+     * fires on every send/recv — Steam's CM ping budget is 1000 ms total.
+     *
+     * Also note before re-enabling: the 0x17 classifier below is WRONG FOR TLS
+     * 1.3. Everything after ServerHello — EncryptedExtensions, Certificate,
+     * CertificateVerify, Finished, NewSessionTicket — uses record type 0x17, so
+     * "TLS-APPDATA" cannot distinguish handshake from payload. That is what led
+     * me to wrongly conclude Steam had received and rejected application data;
+     * the 606-byte read was in fact 2 x (5 + 298) = two NewSessionTickets, and
+     * Steam never sent its request at all. A useful version must track handshake
+     * state, not record type. (Caught by Sol.) */
+    { static int off = -1;
+      if (off < 0) { const char *e = getenv( "MADEIRA_SOCK_WIRE" ); off = !(e && *e && *e != '0'); }
+      if (off) return; }
+    if (getpeername( fd, (struct sockaddr *)&pa, &pl ) != 0) return;   /* not connected */
+    if (pa.ss_family == AF_INET)
+    {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)&pa;
+        if ((ntohl( s4->sin_addr.s_addr ) >> 24) == 127) return;        /* loopback */
+        port = ntohs( s4->sin_port );
+    }
+    else if (pa.ss_family == AF_INET6) port = ntohs( ((const struct sockaddr_in6 *)&pa)->sin6_port );
+    else return;                                                        /* not INET */
+
+    for (i = 0; i < used; i++) if (tab[i].fd == fd && tab[i].port == port) { slot = i; break; }
+    if (slot < 0)
+    {
+        if (used >= 64) return;
+        slot = used++;
+        tab[slot].fd = fd; tab[slot].port = port; tab[slot].n = 0; tab[slot].wouldblock = 0;
+    }
+    if (!announced++)
+        dprintf( 2, "[sock-wire] rev=ml578 armed (external TCP only, 5-byte peek, 12/socket)\n" );
+
+    if (err == EWOULDBLOCK || err == EAGAIN)
+    {
+        if (++tab[slot].wouldblock <= 3 || (tab[slot].wouldblock % 500) == 0)
+            dprintf( 2, "[sock-wire] fd=%d dport=%u %s EWOULDBLOCK #%d rev=ml578\n",
+                     fd, port, is_send ? "send" : "recv", tab[slot].wouldblock );
+        return;
+    }
+    if (tab[slot].n >= 12) return;
+    tab[slot].n++;
+    {
+        const char *kind = "-";
+        if (ret_bytes >= 3 && b)
+        {
+            if (b[0] == 0x16) kind = "TLS-HANDSHAKE";
+            else if (b[0] == 0x15) kind = "TLS-ALERT";
+            else if (b[0] == 0x17) kind = "TLS-APPDATA";
+            else if (b[0] == 0x14) kind = "TLS-CCS";
+            else if (b[0] == 'H' || b[0] == 'G' || b[0] == 'P') kind = "HTTP-ish";
+        }
+        dprintf( 2, "[sock-wire] fd=%d dport=%u %s ret=%ld errno=%d first5=%02x %02x %02x %02x %02x %s rev=ml578\n",
+                 fd, port, is_send ? "SEND" : "RECV", ret_bytes, err,
+                 (ret_bytes > 0 && b) ? b[0] : 0, (ret_bytes > 1 && b) ? b[1] : 0,
+                 (ret_bytes > 2 && b) ? b[2] : 0, (ret_bytes > 3 && b) ? b[3] : 0,
+                 (ret_bytes > 4 && b) ? b[4] : 0, kind );
+    }
+}
+
+static void ios_sock_big_note( int fd, int is_send, long ret_bytes, int err )
+{
+    static struct { int fd; unsigned long long tot[2]; unsigned long long next[2]; } tab[64];
+    static int err_logs;
+    int i, slot = -1;
+
+    if (err)
+    {
+        if (err != EWOULDBLOCK && err != EAGAIN && err != EINTR && err_logs < 64)
+        {
+            err_logs++;
+            dprintf( 2, "[sock-big] %s ERROR fd=%d errno=%d rev=ml464\n", is_send ? "send" : "recv", fd, err );
+        }
+        return;
+    }
+    if (ret_bytes <= 0) return;
+    for (i = 0; i < 64; i++)
+    {
+        if (tab[i].fd == fd) { slot = i; break; }
+        if (slot < 0 && !tab[i].fd) slot = i;
+    }
+    if (slot < 0) return;
+    if (tab[slot].fd != fd)
+    {
+        tab[slot].fd = fd;
+        tab[slot].tot[0] = tab[slot].tot[1] = 0;
+        tab[slot].next[0] = tab[slot].next[1] = 0x20000;
+    }
+    tab[slot].tot[is_send] += (unsigned long long)ret_bytes;
+    if (tab[slot].tot[is_send] >= tab[slot].next[is_send])
+    {
+        union unix_sockaddr peer;
+        socklen_t plen = sizeof(peer);
+        int pport = -1;
+        if (!getpeername( fd, &peer.addr, &plen ) && peer.addr.sa_family == AF_INET)
+            pport = ntohs( peer.in.sin_port );
+        dprintf( 2, "[sock-big] %s fd=%d total=%lluKB peer_port=%d rev=ml464\n",
+                 is_send ? "send" : "recv", fd, tab[slot].tot[is_send] >> 10, pport );
+        tab[slot].next[is_send] = tab[slot].tot[is_send] + 0x80000;
+    }
+}
+/* iOS-Madeira ml469 (wall #79 transport): the ml468 run showed steamwebhelper
+ * re-dialing ws://localhost:6252x/transportsocket/ every ~5s forever, with the
+ * only connect evidence being IPv6 EHOSTUNREACH + IPv4 EINPROGRESS and no
+ * completion, while steam.exe's own connectivity test reported NoLAN.  Nothing
+ * on record proves TCP loopback works AT ALL under this port, so measure it
+ * directly, below wine: bind a listener on 127.0.0.1:0, non-blocking connect
+ * to it, poll for writability, read SO_ERROR, accept, and pass one byte each
+ * way.  Whatever step fails names the layer.  IPv6 ::1 is probed too, since
+ * the guest's first choice is what returned EHOSTUNREACH. */
+#include <poll.h>
+#include <fcntl.h>
+#include <arpa/inet.h>
+void ios_loopback_selftest(void)
+{
+    struct sockaddr_in a4 = { 0 };
+    socklen_t len = sizeof(a4);
+    int ls = -1, cs = -1, as = -1, err = 0, flags, port = 0;
+    socklen_t elen = sizeof(err);
+    struct pollfd pfd;
+    char tx = 0x5a, rx = 0;
+    ssize_t n;
+
+    if ((ls = socket( AF_INET, SOCK_STREAM, 0 )) < 0)
+    { dprintf( 2, "[loopback] FAIL socket errno=%d rev=ml469\n", errno ); return; }
+    a4.sin_family = AF_INET;
+    a4.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    a4.sin_port = 0;
+    if (bind( ls, (struct sockaddr *)&a4, sizeof(a4) ) < 0)
+    { dprintf( 2, "[loopback] FAIL bind errno=%d rev=ml469\n", errno ); goto done; }
+    if (listen( ls, 1 ) < 0)
+    { dprintf( 2, "[loopback] FAIL listen errno=%d rev=ml469\n", errno ); goto done; }
+    if (getsockname( ls, (struct sockaddr *)&a4, &len ) < 0)
+    { dprintf( 2, "[loopback] FAIL getsockname errno=%d rev=ml469\n", errno ); goto done; }
+    port = ntohs( a4.sin_port );
+
+    if ((cs = socket( AF_INET, SOCK_STREAM, 0 )) < 0)
+    { dprintf( 2, "[loopback] FAIL socket2 errno=%d rev=ml469\n", errno ); goto done; }
+    flags = fcntl( cs, F_GETFL, 0 );
+    fcntl( cs, F_SETFL, flags | O_NONBLOCK );
+    if (connect( cs, (struct sockaddr *)&a4, sizeof(a4) ) < 0 && errno != EINPROGRESS)
+    { dprintf( 2, "[loopback] FAIL connect port=%d errno=%d rev=ml469\n", port, errno ); goto done; }
+
+    pfd.fd = cs; pfd.events = POLLOUT; pfd.revents = 0;
+    n = poll( &pfd, 1, 2000 );
+    if (n <= 0)
+    { dprintf( 2, "[loopback] FAIL connect-poll port=%d ret=%d errno=%d (never writable in 2s) rev=ml469\n",
+               port, (int)n, errno ); goto done; }
+    if (getsockopt( cs, SOL_SOCKET, SO_ERROR, &err, &elen ) < 0 || err)
+    { dprintf( 2, "[loopback] FAIL connect-so_error port=%d so_error=%d revents=0x%x rev=ml469\n",
+               port, err, pfd.revents ); goto done; }
+
+    if ((as = accept( ls, NULL, NULL )) < 0)
+    { dprintf( 2, "[loopback] FAIL accept port=%d errno=%d rev=ml469\n", port, errno ); goto done; }
+    if ((n = send( cs, &tx, 1, 0 )) != 1)
+    { dprintf( 2, "[loopback] FAIL send port=%d ret=%d errno=%d rev=ml469\n", port, (int)n, errno ); goto done; }
+    pfd.fd = as; pfd.events = POLLIN; pfd.revents = 0;
+    if (poll( &pfd, 1, 2000 ) <= 0)
+    { dprintf( 2, "[loopback] FAIL recv-poll port=%d (byte never arrived in 2s) rev=ml469\n", port ); goto done; }
+    if ((n = recv( as, &rx, 1, 0 )) != 1 || rx != tx)
+    { dprintf( 2, "[loopback] FAIL recv port=%d ret=%d byte=0x%02x errno=%d rev=ml469\n",
+               port, (int)n, rx, errno ); goto done; }
+    dprintf( 2, "[loopback] OK ipv4 127.0.0.1:%d connect+accept+1-byte roundtrip rev=ml469\n", port );
+
+done:
+    if (as >= 0) close( as );
+    if (cs >= 0) close( cs );
+    if (ls >= 0) close( ls );
+
+#ifdef AF_INET6
+    {
+        struct sockaddr_in6 a6 = { 0 };
+        int l6 = -1, c6 = -1;
+        socklen_t l6len = sizeof(a6);
+        a6.sin6_family = AF_INET6;
+        a6.sin6_addr = in6addr_loopback;
+        if ((l6 = socket( AF_INET6, SOCK_STREAM, 0 )) < 0)
+        { dprintf( 2, "[loopback] ipv6 no socket errno=%d rev=ml469\n", errno ); return; }
+        if (bind( l6, (struct sockaddr *)&a6, sizeof(a6) ) < 0 || listen( l6, 1 ) < 0 ||
+            getsockname( l6, (struct sockaddr *)&a6, &l6len ) < 0)
+        { dprintf( 2, "[loopback] ipv6 bind/listen FAIL errno=%d rev=ml469\n", errno ); close( l6 ); return; }
+        if ((c6 = socket( AF_INET6, SOCK_STREAM, 0 )) >= 0)
+        {
+            /* non-blocking like the v4 leg: a blackholed SYN must cost 2s,
+             * not the platform connect timeout, on the monitor thread */
+            int f6 = fcntl( c6, F_GETFL, 0 );
+            int r, e6 = 0;
+            socklen_t e6len = sizeof(e6);
+            fcntl( c6, F_SETFL, f6 | O_NONBLOCK );
+            r = connect( c6, (struct sockaddr *)&a6, sizeof(a6) );
+            if (r < 0 && errno == EINPROGRESS)
+            {
+                struct pollfd p6;
+                p6.fd = c6; p6.events = POLLOUT; p6.revents = 0;
+                if (poll( &p6, 1, 2000 ) <= 0) e6 = ETIMEDOUT;
+                else if (getsockopt( c6, SOL_SOCKET, SO_ERROR, &e6, &e6len ) < 0) e6 = errno;
+                r = e6 ? -1 : 0;
+            }
+            else if (r < 0) e6 = errno;
+            dprintf( 2, "[loopback] ipv6 [::1]:%d connect ret=%d errno=%d rev=ml469\n",
+                     ntohs( a6.sin6_port ), r, e6 );
+            close( c6 );
+        }
+        close( l6 );
+    }
+#endif
+}
+
+#else
+#define ios_sock_big_note( fd, is_send, ret_bytes, err ) do { } while (0)
+#define ios_sock_wire( fd, is_send, buf, ret_bytes, err ) do { } while (0)
+#define ios_sock_tl( fd, is_send, buf, ret_bytes, err ) do { } while (0)
+#endif
+
 static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *size )
 {
     char control_buffer[512];
@@ -930,26 +1308,32 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
             errno = EWOULDBLOCK;
 
         if (errno != EWOULDBLOCK) WARN( "recvmsg: %s\n", strerror( errno ) );
+        ios_sock_big_note( fd, 0, 0, errno );
+        ios_sock_wire( fd, 0, NULL, 0, errno );
+        ios_sock_tl( fd, 0, NULL, 0, errno );
         return sock_errno_to_status( errno );
     }
+    ios_sock_big_note( fd, 0, ret, 0 );
+    ios_sock_wire( fd, 0, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+    ios_sock_tl( fd, 0, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
 
     status = (hdr.msg_flags & MSG_TRUNC) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
     if (async->icmp_over_dgram)
-        ret = fixup_icmp_over_dgram( &hdr, &unix_addr, async->handle, ret, &status );
+        ret = fixup_icmp_over_dgram( &hdr, &unix_addr, async->io.handle, ret, &status );
 
     if (async->control)
     {
         if (async->icmp_over_dgram)
             FIXME( "May return extra control headers.\n" );
 
-        if (in_wow64_call())
+        if (afd_is_wow64_caller())
         {
             char control_buffer64[512];
             WSABUF wsabuf;
 
             wsabuf.len = sizeof(control_buffer64);
             wsabuf.buf = control_buffer64;
-            if (convert_unix_control_headers( &hdr, &wsabuf, async->ctrlrecv_options ))
+            if (convert_control_headers( &hdr, &wsabuf ))
             {
                 if (!wow64_translate_control( &wsabuf, async->control ))
                 {
@@ -967,7 +1351,7 @@ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *siz
         }
         else
         {
-            if (!convert_unix_control_headers( &hdr, async->control, async->ctrlrecv_options ))
+            if (!convert_control_headers( &hdr, async->control ))
             {
                 WARN( "Application passed insufficient room for control headers.\n" );
                 *async->ret_flags |= WS_MSG_CTRUNC;
@@ -998,7 +1382,7 @@ static BOOL async_recv_proc( void *user, ULONG_PTR *info, unsigned int *status )
 
     if (*status == STATUS_ALERTED)
     {
-        if ((*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
+        if ((*status = server_get_unix_fd( async->io.handle, 0, &fd, &needs_close, NULL, NULL )))
             return TRUE;
 
         *status = try_recv( fd, async, info );
@@ -1055,7 +1439,6 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
         wait_handle = wine_server_ptr_handle( reply->wait );
         options     = reply->options;
         nonblocking = reply->nonblocking;
-        async->ctrlrecv_options = reply->ctrlrecv_options;
     }
     SERVER_END_REQ;
 
@@ -1098,18 +1481,17 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
 
     async_size = offsetof( struct async_recv_ioctl, iov[count] );
 
-    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc )))
+    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc, handle )))
         return STATUS_NO_MEMORY;
 
-    async->handle = handle;
     async->count = count;
-    if (in_wow64_call())
+    if (afd_is_wow64_caller())
     {
         const struct afd_wsabuf_32 *buffers = buffers_ptr;
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = ULongToPtr( buffers[i].buf );
+            async->iov[i].iov_base = afd_guest_ptr( buffers[i].buf );
             async->iov[i].iov_len = buffers[i].len;
         }
     }
@@ -1129,7 +1511,6 @@ static NTSTATUS sock_ioctl_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
     async->addr_len = addr_len;
     async->ret_flags = ret_flags;
     async->icmp_over_dgram = is_icmp_over_dgram( fd );
-    async->ctrlrecv_options = 0;
 
     return sock_recv( handle, event, apc, apc_user, io, fd, async, force_async );
 }
@@ -1141,9 +1522,9 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     static const DWORD async_size = offsetof( struct async_recv_ioctl, iov[1] );
     struct async_recv_ioctl *async;
 
-    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc )))
+    if (!(async = (struct async_recv_ioctl *)alloc_fileio( async_size, async_recv_proc, handle )))
         return STATUS_NO_MEMORY;
-    async->handle = handle;
+
     async->count = 1;
     async->iov[0].iov_base = buffer;
     async->iov[0].iov_len = length;
@@ -1153,7 +1534,6 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     async->addr_len = NULL;
     async->ret_flags = NULL;
     async->icmp_over_dgram = is_icmp_over_dgram( fd );
-    async->ctrlrecv_options = 0;
 
     return sock_recv( handle, event, apc, apc_user, io, fd, async, 1 );
 }
@@ -1162,7 +1542,6 @@ NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
 static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
 {
     union unix_sockaddr unix_addr;
-    char control_buffer[512];
     struct msghdr hdr;
     int attempt = 0;
     int sock_type;
@@ -1211,67 +1590,6 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
     hdr.msg_iov = async->iov + async->iov_cursor;
     hdr.msg_iovlen = async->count - async->iov_cursor;
 
-    if (async->control.len)
-    {
-        SIZE_T input_len = async->control.len;
-        ULONG maxsize = sizeof(control_buffer), msg_size;
-        struct cmsghdr *cmsg;
-        NTSTATUS status;
-
-        hdr.msg_control = control_buffer;
-        hdr.msg_controllen = sizeof(control_buffer);
-
-        cmsg = CMSG_FIRSTHDR(&hdr);
-
-        if (in_wow64_call())
-        {
-            struct cmsghdr_32 *win_cmsg;
-
-            if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
-            win_cmsg = (struct cmsghdr_32 *)async->control.buf;
-            while (input_len)
-            {
-                if (input_len < cmsg_align_32(sizeof(*win_cmsg))) return STATUS_INVALID_PARAMETER;
-                msg_size = cmsg_align_32(win_cmsg->cmsg_len);
-                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
-                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
-                                                           win_cmsg + 1, win_cmsg->cmsg_len - cmsg_align_32(sizeof(*win_cmsg)) )))
-                {
-                    WARN( "Failed to convert control message, status %#x.\n", status );
-                    return status;
-                }
-                win_cmsg = (struct cmsghdr_32 *)((char *)win_cmsg + msg_size);
-                input_len -= msg_size;
-            }
-        }
-        else
-        {
-            WSACMSGHDR *win_cmsg;
-
-            if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg))) return STATUS_ACCESS_VIOLATION;
-            win_cmsg = (WSACMSGHDR *)async->control.buf;
-            while (input_len)
-            {
-                if (input_len < WSA_CMSG_ALIGN(sizeof(*win_cmsg)))
-                {
-                    if (is_old_wow64()) return STATUS_INVALID_PARAMETER;
-                    break;
-                }
-                msg_size = WSA_CMSG_ALIGN(win_cmsg->cmsg_len);
-                if (input_len < msg_size) return STATUS_INVALID_PARAMETER;
-                if ((status = convert_win_control_message( fd, &hdr, &cmsg, win_cmsg->cmsg_level, win_cmsg->cmsg_type, &maxsize,
-                                                           win_cmsg + 1, win_cmsg->cmsg_len - WSA_CMSG_ALIGN(sizeof(*win_cmsg)) )))
-                {
-                    WARN( "Failed to convert control message, status %#x.\n", status );
-                    return status;
-                }
-                win_cmsg = (WSACMSGHDR *)((char *)win_cmsg + msg_size);
-                input_len -= msg_size;
-            }
-        }
-        hdr.msg_controllen = sizeof(control_buffer) - maxsize;
-    }
-
     while ((ret = sendmsg( fd, &hdr, async->unix_flags )) == -1)
     {
         if (errno == EISCONN)
@@ -1293,11 +1611,17 @@ static NTSTATUS try_send( int fd, struct async_send_ioctl *async )
                 continue;
             }
 
+            ios_sock_big_note( fd, 1, 0, errno );
+            ios_sock_wire( fd, 1, NULL, 0, errno );
+            ios_sock_tl( fd, 1, NULL, 0, errno );
             return sock_errno_to_status( errno );
         }
     }
 
     async->sent_len += ret;
+    ios_sock_big_note( fd, 1, ret, 0 );
+    ios_sock_wire( fd, 1, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+    ios_sock_tl( fd, 1, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
 
     while (async->iov_cursor < async->count && ret >= async->iov[async->iov_cursor].iov_len)
         ret -= async->iov[async->iov_cursor++].iov_len;
@@ -1320,7 +1644,7 @@ static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
     if (*status == STATUS_ALERTED)
     {
         needs_close = FALSE;
-        if ((fd = async->fd) == -1 && (*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
+        if ((fd = async->fd) == -1 && (*status = server_get_unix_fd( async->io.handle, 0, &fd, &needs_close, NULL, NULL )))
             return TRUE;
 
         *status = try_send( fd, async );
@@ -1353,7 +1677,7 @@ static void sock_save_icmp_id( struct async_send_ioctl *async )
     seq = h->un.echo.sequence;
     SERVER_START_REQ( socket_send_icmp_id )
     {
-        req->handle = wine_server_obj_handle( async->handle );
+        req->handle = wine_server_obj_handle( async->io.handle );
         req->icmp_id = id;
         req->icmp_seq = seq;
         if (wine_server_call( req ))
@@ -1416,14 +1740,13 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
             addr_size = max( 0, async->addr_len );
             async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
                          + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
-            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
+            if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
             {
                 status = STATUS_NO_MEMORY;
             }
             else
             {
                 /* Use a local copy of socket fd so the async send works after socket handle is closed. */
-                rem_async->handle = handle;
                 rem_async->fd = dup( fd );
                 rem_async->count = 1;
                 p = (char *)rem_async + offsetof( struct async_send_ioctl, iov[1] );
@@ -1437,7 +1760,6 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
                 rem_async->unix_flags = async->unix_flags;
                 memcpy( p, async->addr, addr_size );
                 rem_async->addr = (const struct WS_sockaddr *)p;
-                rem_async->control = async->control;
                 p += addr_size;
                 rem_async->addr_len = async->addr_len;
                 rem_async->iov_cursor = 0;
@@ -1472,9 +1794,8 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
 }
 
 static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
-                                 IO_STATUS_BLOCK *io, int fd, const void *buffers_ptr, const void *control_ptr,
-                                 unsigned int count, const struct WS_sockaddr *addr, unsigned int addr_len,
-                                 int unix_flags, int force_async )
+                                 IO_STATUS_BLOCK *io, int fd, const void *buffers_ptr, unsigned int count,
+                                 const struct WS_sockaddr *addr, unsigned int addr_len, int unix_flags, int force_async )
 {
     struct async_send_ioctl *async;
     DWORD async_size;
@@ -1482,52 +1803,28 @@ static NTSTATUS sock_ioctl_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
 
     async_size = offsetof( struct async_send_ioctl, iov[count] );
 
-    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
+    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
         return STATUS_NO_MEMORY;
 
-    async->handle = handle;
     async->count = count;
-    async->control.len = 0;
-    if (in_wow64_call())
+    if (afd_is_wow64_caller())
     {
-        const struct afd_wsabuf_32 *wsabuf32 = buffers_ptr;
+        const struct afd_wsabuf_32 *buffers = buffers_ptr;
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = ULongToPtr( wsabuf32[i].buf );
-            async->iov[i].iov_len = wsabuf32[i].len;
-        }
-        if ((wsabuf32 = control_ptr))
-        {
-            if (!wsabuf32->len != !wsabuf32->buf) return STATUS_ACCESS_VIOLATION;
-            if (wsabuf32->len > sizeof(async->control.buf))
-            {
-                FIXME( "len %u, buffer too small.\n", wsabuf32->len );
-                return STATUS_BUFFER_OVERFLOW;
-            }
-            async->control.len = wsabuf32->len;
-            memcpy( async->control.buf, ULongToPtr( wsabuf32->buf ), async->control.len );
+            async->iov[i].iov_base = afd_guest_ptr( buffers[i].buf );
+            async->iov[i].iov_len = buffers[i].len;
         }
     }
     else
     {
-        const WSABUF *wsabuf = buffers_ptr;
+        const WSABUF *buffers = buffers_ptr;
 
         for (i = 0; i < count; ++i)
         {
-            async->iov[i].iov_base = wsabuf[i].buf;
-            async->iov[i].iov_len = wsabuf[i].len;
-        }
-        if ((wsabuf = control_ptr))
-        {
-            if (!wsabuf->len != !wsabuf->buf) return STATUS_ACCESS_VIOLATION;
-            if (wsabuf->len > sizeof(async->control.buf))
-            {
-                FIXME( "len %u, buffer too small.\n", wsabuf->len );
-                return STATUS_BUFFER_OVERFLOW;
-            }
-            async->control.len = wsabuf->len;
-            memcpy( async->control.buf, wsabuf->buf, async->control.len );
+            async->iov[i].iov_base = buffers[i].buf;
+            async->iov[i].iov_len = buffers[i].len;
         }
     }
     async->fd = -1;
@@ -1547,10 +1844,9 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     static const DWORD async_size = offsetof( struct async_send_ioctl, iov[1] );
     struct async_send_ioctl *async;
 
-    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
+    if (!(async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc, handle )))
         return STATUS_NO_MEMORY;
 
-    async->handle = handle;
     async->fd = -1;
     async->count = 1;
     async->iov[0].iov_base = (void *)buffer;
@@ -1560,7 +1856,6 @@ NTSTATUS sock_write( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc,
     async->addr_len = 0;
     async->iov_cursor = 0;
     async->sent_len = 0;
-    async->control.len = 0;
 
     return sock_send( handle, event, apc, apc_user, io, fd, async, SERVER_SOCKET_IO_FORCE_ASYNC );
 }
@@ -1571,6 +1866,9 @@ static ssize_t do_send( int fd, const void *buffer, size_t len, int flags )
     ssize_t ret;
     while ((ret = send( fd, buffer, len, flags )) < 0 && errno == EINTR);
     if (ret < 0 && errno != EWOULDBLOCK) WARN( "send: %s\n", strerror( errno ) );
+    /* ml464: this is the TransmitFile data path — steam's HTTP server serving
+     * static steamui files lands here. */
+    ios_sock_big_note( fd, 1, ret < 0 ? 0 : ret, ret < 0 ? errno : 0 );
     return ret;
 }
 
@@ -1614,6 +1912,20 @@ static NTSTATUS try_transmit( int sock_fd, int file_fd, struct async_transmit_io
             else
                 ret = pread( file_fd, async->buffer, read_size, async->offset.QuadPart );
         } while (ret < 0 && errno == EINTR);
+#ifdef __APPLE__
+        /* ml464 (#78): a TransmitFile whose SOCKET sends look clean but whose
+         * transfer stops implicates this read — name it. */
+        if (ret < 0)
+        {
+            static int xmit_read_logs;
+            if (xmit_read_logs < 16)
+            {
+                xmit_read_logs++;
+                dprintf( 2, "[sock-big] transmit FILE-READ ERROR file_fd=%d errno=%d read_size=%u file_cursor=%u rev=ml464\n",
+                         file_fd, errno, read_size, (unsigned)async->file_cursor );
+            }
+        }
+#endif
         if (ret < 0) return errno_to_status( errno );
         TRACE( "read returned %zd\n", ret );
 
@@ -1649,7 +1961,7 @@ static BOOL async_transmit_proc( void *user, ULONG_PTR *info, unsigned int *stat
 
     if (*status == STATUS_ALERTED)
     {
-        if ((*status = server_get_unix_fd( async->handle, 0, &sock_fd, &sock_needs_close, NULL, NULL )))
+        if ((*status = server_get_unix_fd( async->io.handle, 0, &sock_fd, &sock_needs_close, NULL, NULL )))
             return TRUE;
 
         if (async->file && (*status = server_get_unix_fd( async->file, 0, &file_fd, &file_needs_close, NULL, NULL )))
@@ -1701,10 +2013,9 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
         }
     }
 
-    if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async), async_transmit_proc )))
+    if (!(async = (struct async_transmit_ioctl *)alloc_fileio( sizeof(*async), async_transmit_proc, handle )))
         return STATUS_NO_MEMORY;
 
-    async->handle = handle;
     async->file = ULongToHandle( params->file );
     async->buffer_size = params->buffer_size ? params->buffer_size : 65536;
     if (!(async->buffer = malloc( async->buffer_size )))
@@ -1719,9 +2030,9 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
     async->tail_cursor = 0;
     async->file_len = params->file_len;
     async->flags = params->flags;
-    async->head = u64_to_user_ptr(params->head_ptr);
+    async->head = afd_guest_ptr(params->head_ptr);
     async->head_len = params->head_len;
-    async->tail = u64_to_user_ptr(params->tail_ptr);
+    async->tail = afd_guest_ptr(params->tail_ptr);
     async->tail_len = params->tail_len;
     async->offset = params->offset;
 
@@ -1772,14 +2083,26 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
     int fd, needs_close = FALSE;
     socklen_t len = out_size;
     NTSTATUS status;
-    int ret;
+    int ret, err, copy = 0;
+    char local[256];
 
     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
         return status;
 
     ret = getsockopt( fd, level, option, out_buffer, &len );
+    /* On iOS, Madeira maps anonymous RWX memory as an RX view with a separate RW alias (W^X): the kernel cannot write
+     * such a buffer (EFAULT, so WSAEFAULT where Windows succeeds), while a store into it is redirected to the alias.
+     * BCD: the local copy is taken only then, where the call failed before; every other call is the direct one above,
+     * as it always was (the copy is bounded, so a caller's length is never allocated). */
+    if (ret && errno == EFAULT)
+    {
+        len = min( out_size, sizeof(local) );
+        if (!(ret = getsockopt( fd, level, option, local, &len ))) copy = 1;
+    }
+    err = errno;
     if (needs_close) close( fd );
-    if (ret) return sock_errno_to_status( errno );
+    if (ret) return sock_errno_to_status( err );
+    if (copy) memcpy( out_buffer, local, len );
     if (io)
     {
         io->Status = STATUS_SUCCESS;
@@ -1807,48 +2130,6 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
 }
 
 
-#ifdef __linux__
-static NTSTATUS do_ip_multicast_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int option,
-                                            const void *in_buffer, ULONG in_size )
-{
-    const struct ip_mreq *mreq = in_buffer;
-    struct in_addr address;
-    struct ip_mreqn mreqn;
-
-    memset( &mreqn, 0, sizeof(mreqn) );
-    if (option == IP_MULTICAST_IF)
-    {
-        if (in_size < sizeof(struct in_addr)) return STATUS_ACCESS_VIOLATION;
-        address = *(struct in_addr *)in_buffer;
-    }
-    else
-    {
-        if (in_size < sizeof(*mreq)) return STATUS_ACCESS_VIOLATION;
-        address = mreq->imr_interface;
-        mreqn.imr_multiaddr = mreq->imr_multiaddr;
-    }
-    if (*(BYTE *)&address)
-        mreqn.imr_address = address;
-    else
-        mreqn.imr_ifindex = ntohl(address.s_addr);
-
-    return do_setsockopt( handle, io, IPPROTO_IP, option, &mreqn, sizeof(mreqn) );
-}
-#else
-static NTSTATUS do_ip_multicast_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int option,
-                                             const void *in_buffer, ULONG in_size )
-{
-    if (option == IP_MULTICAST_IF)
-    {
-        if (in_size < sizeof(struct in_addr)) return STATUS_ACCESS_VIOLATION;
-        return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, sizeof(struct in_addr) );
-    }
-    if (in_size < sizeof(WS_IP_MREQ)) return STATUS_ACCESS_VIOLATION;
-    return do_setsockopt( handle, io, IPPROTO_IP, option, in_buffer, sizeof(WS_IP_MREQ) );
-}
-#endif
-
-
 static int get_sock_type( HANDLE handle )
 {
     int sock_type;
@@ -1857,47 +2138,6 @@ static int get_sock_type( HANDLE handle )
     return sock_type;
 }
 
-
-/* Returns the address family of a socket, or AF_UNSPEC if it cannot be determined.
- * If addr is not NULL, it receives the local address of the socket. */
-static int get_socket_af( HANDLE handle, union unix_sockaddr *addr )
-{
-    union unix_sockaddr local;
-    socklen_t len = sizeof(local);
-    int fd, needs_close = FALSE, af = AF_UNSPEC;
-
-    if (server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )) return AF_UNSPEC;
-
-    if (!getsockname( fd, &local.addr, &len ))
-    {
-        af = local.addr.sa_family;
-        if (addr) *addr = local;
-    }
-    if (needs_close) close( fd );
-    return af;
-}
-
-#if defined(TCP_USER_TIMEOUT) && defined(TCP_SYNCNT)
-static int get_tcp_connect_timeout( const TCP_INITIAL_RTO_PARAMETERS *params )
-{
-    UINT rtt = params->Rtt, count = params->MaxSynRetransmissions;
-
-    if ((rtt == TCP_INITIAL_RTO_UNSPECIFIED_RTT || rtt == TCP_INITIAL_RTO_DEFAULT_RTT) &&
-        (count == TCP_INITIAL_RTO_UNSPECIFIED_MAX_SYN_RETRANSMISSIONS ||
-         count == TCP_INITIAL_RTO_DEFAULT_MAX_SYN_RETRANSMISSIONS))
-        return 21000;
-
-    if (rtt == TCP_INITIAL_RTO_UNSPECIFIED_RTT || rtt == TCP_INITIAL_RTO_DEFAULT_RTT) rtt = 1000;
-    else rtt = max( 300, min( rtt, 3000 ));
-
-    if (count == TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS) count = 0;
-    else if (count == TCP_INITIAL_RTO_UNSPECIFIED_MAX_SYN_RETRANSMISSIONS ||
-             count == TCP_INITIAL_RTO_DEFAULT_MAX_SYN_RETRANSMISSIONS) count = 4;
-
-    if (count > 31) return INT_MAX;
-    return min( (INT64)rtt * (((INT64)1 << (count + 1)) - 1), INT_MAX );
-}
-#endif
 
 NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
                      UINT code, void *in_buffer, UINT in_size, void *out_buffer, UINT out_size )
@@ -1958,7 +2198,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_GET_EVENTS:
         {
             struct afd_get_events_params *params = out_buffer;
+#ifdef WINE_IOS
+            HANDLE reset_event = afd_event_handle_arg( in_buffer ); /* sic */
+#else
             HANDLE reset_event = in_buffer; /* sic */
+#endif
 
             TRACE( "reset_event %p\n", reset_event );
             if (in_size) FIXME( "unexpected input size %u\n", in_size );
@@ -2001,7 +2245,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
             if (out_size) FIXME( "unexpected output size %u\n", out_size );
 
-            if (in_wow64_call())
+            if (afd_is_wow64_caller())
             {
                 const struct afd_recv_params_32 *params32 = in_buffer;
 
@@ -2013,7 +2257,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
                 params.recv_flags = params32->recv_flags;
                 params.msg_flags = params32->msg_flags;
-                params.buffers = ULongToPtr( params32->buffers );
+                params.buffers = afd_guest_ptr( params32->buffers );
                 params.count = params32->count;
             }
             else
@@ -2054,7 +2298,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         case IOCTL_AFD_WINE_RECVMSG:
         {
             struct afd_recvmsg_params *params = in_buffer;
-            unsigned int *ws_flags = u64_to_user_ptr(params->ws_flags_ptr);
+            unsigned int *ws_flags = afd_guest_ptr(params->ws_flags_ptr);
             int unix_flags = 0;
 
             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
@@ -2072,9 +2316,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 unix_flags |= MSG_PEEK;
             if (*ws_flags & WS_MSG_WAITALL)
                 FIXME( "MSG_WAITALL is not supported\n" );
-            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, u64_to_user_ptr(params->buffers_ptr),
-                                      params->count, u64_to_user_ptr(params->control_ptr),
-                                      u64_to_user_ptr(params->addr_ptr), u64_to_user_ptr(params->addr_len_ptr),
+            status = sock_ioctl_recv( handle, event, apc, apc_user, io, fd, afd_guest_ptr(params->buffers_ptr),
+                                      params->count, afd_guest_ptr(params->control_ptr),
+                                      afd_guest_ptr(params->addr_ptr), afd_guest_ptr(params->addr_len_ptr),
                                       ws_flags, unix_flags, params->force_async );
             if (needs_close) close( fd );
             return status;
@@ -2100,9 +2344,8 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 WARN( "ignoring MSG_PARTIAL\n" );
             if (params->ws_flags & ~(WS_MSG_OOB | WS_MSG_PARTIAL))
                 FIXME( "unknown flags %#x\n", params->ws_flags );
-            status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, u64_to_user_ptr( params->buffers_ptr ),
-                                      u64_to_user_ptr( params->control_ptr ),
-                                      params->count, u64_to_user_ptr( params->addr_ptr ), params->addr_len,
+            status = sock_ioctl_send( handle, event, apc, apc_user, io, fd, afd_guest_ptr( params->buffers_ptr ),
+                                      params->count, afd_guest_ptr( params->addr_ptr ), params->addr_len,
                                       unix_flags, params->force_async );
             if (needs_close) close( fd );
             return status;
@@ -2357,55 +2600,6 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return STATUS_SUCCESS;
         }
 
-        case IOCTL_AFD_WINE_TCP_INITIAL_RTO:
-        {
-            const TCP_INITIAL_RTO_PARAMETERS *params = in_buffer;
-
-            if (!in_buffer || in_size < sizeof(*params))
-                return STATUS_BUFFER_TOO_SMALL;
-
-            if (get_sock_type( handle ) != SOCK_STREAM)
-                return STATUS_NOT_SUPPORTED;
-
-            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, &options )))
-                return status;
-
-#if defined(TCP_USER_TIMEOUT) && defined(TCP_SYNCNT)
-            {
-                struct tcp_info info;
-                socklen_t info_len = sizeof(info);
-                int timeout, syncnt = 127;
-
-                if (getsockopt( fd, IPPROTO_TCP, TCP_INFO, &info, &info_len ))
-                {
-                    status = sock_errno_to_status( errno );
-                    break;
-                }
-
-                if (info.tcpi_state != TCP_CLOSE && info.tcpi_state != TCP_LISTEN)
-                {
-                    status = STATUS_INVALID_PARAMETER;
-                    break;
-                }
-
-                timeout = get_tcp_connect_timeout( params );
-                if (info.tcpi_state == TCP_CLOSE &&
-                    (setsockopt( fd, IPPROTO_TCP, TCP_SYNCNT, &syncnt, sizeof(syncnt) ) < 0 ||
-                     setsockopt( fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof(timeout) ) < 0))
-                {
-                    status = sock_errno_to_status( errno );
-                    break;
-                }
-            }
-#else
-            FIXME( "TCP_INITIAL_RTO is not implemented.\n" );
-#endif
-
-            if (needs_close) close( fd );
-            file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
-            return STATUS_SUCCESS;
-        }
-
         case IOCTL_AFD_WINE_GETPEERNAME:
             if (in_size) FIXME( "unexpected input size %u\n", in_size );
 
@@ -2465,7 +2659,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, SOL_SOCKET, SO_OOBINLINE, in_buffer, in_size );
 
         case IOCTL_AFD_WINE_SET_IP_ADD_MEMBERSHIP:
-            return do_ip_multicast_setsockopt( handle, io, IP_ADD_MEMBERSHIP, in_buffer, in_size );
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_ADD_MEMBERSHIP, in_buffer, in_size );
 
 #ifdef IP_ADD_SOURCE_MEMBERSHIP
         case IOCTL_AFD_WINE_SET_IP_ADD_SOURCE_MEMBERSHIP:
@@ -2487,6 +2681,14 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
 #ifdef IP_DONTFRAG
             ret = getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, out_buffer, &len );
+            if (ret && errno == EFAULT)
+            {   /* a local copy where the kernel cannot write the buffer, see do_getsockopt */
+                char value[sizeof(DWORD)];
+
+                len = min( out_size, sizeof(value) );
+                ret = getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, value, &len );
+                if (!ret) memcpy( out_buffer, value, len );
+            }
 #elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT)
             {
                 int value;
@@ -2537,7 +2739,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_SET_IP_DROP_MEMBERSHIP:
-            return do_ip_multicast_setsockopt( handle, io, IP_DROP_MEMBERSHIP, in_buffer, in_size );
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_DROP_MEMBERSHIP, in_buffer, in_size );
 
 #ifdef IP_ADD_SOURCE_MEMBERSHIP
         case IOCTL_AFD_WINE_SET_IP_DROP_SOURCE_MEMBERSHIP:
@@ -2565,7 +2767,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int sock_type = get_sock_type( handle );
             if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
-            return do_ip_multicast_setsockopt( handle, io, IP_MULTICAST_IF, in_buffer, in_size );
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_MULTICAST_IF, in_buffer, in_size );
         }
 
         case IOCTL_AFD_WINE_GET_IP_MULTICAST_LOOP:
@@ -2632,6 +2834,22 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         }
 #endif
 
+#ifdef IP_RECVTOS
+        case IOCTL_AFD_WINE_GET_IP_RECVTOS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_getsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, out_buffer, out_size );
+        }
+
+        case IOCTL_AFD_WINE_SET_IP_RECVTOS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_setsockopt( handle, io, IPPROTO_IP, IP_RECVTOS, in_buffer, in_size );
+        }
+#endif
+
 #ifdef IP_RECVTTL
         case IOCTL_AFD_WINE_GET_IP_RECVTTL:
         {
@@ -2688,6 +2906,14 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
 #ifdef IPV6_DONTFRAG
             ret = getsockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
+            if (ret && errno == EFAULT)
+            {   /* a local copy where the kernel cannot write the buffer, see do_getsockopt */
+                char value[sizeof(DWORD)];
+
+                len = min( out_size, sizeof(value) );
+                ret = getsockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, value, &len );
+                if (!ret) memcpy( out_buffer, value, len );
+            }
 #elif defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
             {
                 int value;
@@ -2724,7 +2950,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         {
             int value = *(DWORD *)in_buffer ? IPV6_PMTUDISC_DO : IPV6_PMTUDISC_DONT;
 
-            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value, sizeof(value) );
+            return do_setsockopt( handle, io, IPPROTO_IP, IPV6_MTU_DISCOVER, &value, sizeof(value) );
         }
 #else
         {
@@ -2815,6 +3041,22 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
         }
 #endif
 
+#ifdef IPV6_RECVTCLASS
+        case IOCTL_AFD_WINE_GET_IPV6_RECVTCLASS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, out_buffer, out_size );
+        }
+
+        case IOCTL_AFD_WINE_SET_IPV6_RECVTCLASS:
+        {
+            int sock_type = get_sock_type( handle );
+            if (sock_type != SOCK_DGRAM && sock_type != SOCK_RAW) return STATUS_INVALID_PARAMETER;
+            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_RECVTCLASS, in_buffer, in_size );
+        }
+#endif
+
         case IOCTL_AFD_WINE_GET_IPV6_UNICAST_HOPS:
             return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_UNICAST_HOPS, out_buffer, out_size );
 
@@ -2830,32 +3072,28 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 #endif
 
         case IOCTL_AFD_WINE_GET_IPV6_V6ONLY:
-            if (get_socket_af( handle, NULL ) == AF_INET)
-            {
-                /* querying IPV6_V6ONLY succeeds on an IPv4 socket, and returns 1 */
-                memset( out_buffer, 0, out_size );
-                if (out_size) *(char *)out_buffer = 1;
-                if (io)
-                {
-                    io->Status = STATUS_SUCCESS;
-                    io->Information = out_size;
-                }
-                return STATUS_SUCCESS;
-            }
             return do_getsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_IPV6_V6ONLY:
         {
             union unix_sockaddr addr;
+            socklen_t len = sizeof(addr);
+            int ret;
 
-            if (get_socket_af( handle, &addr ) == AF_INET && !addr.in.sin_port)
+            if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+                return status;
+
+            if (!getsockname( fd, &addr.addr, &len ) && addr.addr.sa_family == AF_INET && !addr.in.sin_port)
             {
                 /* changing IPV6_V6ONLY succeeds on an unbound IPv4 socket */
                 WARN( "ignoring IPV6_V6ONLY on an unbound IPv4 socket\n" );
-                if (io) io->Status = STATUS_SUCCESS;
-                return STATUS_SUCCESS;
+                status = STATUS_SUCCESS;
+                break;
             }
-            return do_setsockopt( handle, io, IPPROTO_IPV6, IPV6_V6ONLY, in_buffer, in_size );
+
+            ret = setsockopt( fd, IPPROTO_IPV6, IPV6_V6ONLY, in_buffer, in_size );
+            status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS;
+            break;
         }
 
 #ifdef HAS_IPX
@@ -2964,29 +3202,17 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPALIVE, in_buffer, in_size );
 #endif
 
-#if defined(TCP_KEEPINTVL)
         case IOCTL_AFD_WINE_GET_TCP_KEEPINTVL:
             return do_getsockopt( handle, io, IPPROTO_TCP, TCP_KEEPINTVL, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_TCP_KEEPINTVL:
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPINTVL, in_buffer, in_size );
-#endif
 
-#if defined(TCP_KEEPCNT)
         case IOCTL_AFD_WINE_GET_TCP_KEEPCNT:
             return do_getsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, out_buffer, out_size );
 
         case IOCTL_AFD_WINE_SET_TCP_KEEPCNT:
             return do_setsockopt( handle, io, IPPROTO_TCP, TCP_KEEPCNT, in_buffer, in_size );
-#endif
-
-#if defined(UDP_SEGMENT)
-        case IOCTL_AFD_WINE_GET_UDP_SEND_MSG_SIZE:
-            return do_getsockopt( handle, io, IPPROTO_UDP, UDP_SEGMENT, out_buffer, out_size );
-
-        case IOCTL_AFD_WINE_SET_UDP_SEND_MSG_SIZE:
-            return do_setsockopt( handle, io, IPPROTO_UDP, UDP_SEGMENT, in_buffer, in_size );
-#endif
 
         default:
         {

@@ -16,6 +16,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Modified by BCD on 2026-12-16 for the iOS audio driver. LGPL-2.1-or-later. */
 
 #include "audioclient.h"
 #include "mmdeviceapi.h"
@@ -80,9 +81,19 @@ struct create_stream_params
     stream_handle *stream;
 };
 
+#ifdef BCD_IOS_AUDIO_PE
+struct timer_loop_params
+{
+    stream_handle stream;
+};
+#endif
+
 struct release_stream_params
 {
     stream_handle stream;
+#ifdef BCD_IOS_AUDIO_PE
+    HANDLE timer_thread;
+#endif
     HRESULT result;
 };
 
@@ -323,14 +334,21 @@ enum unix_funcs
 {
     process_attach,
     process_detach,
+#ifdef BCD_IOS_AUDIO_PE
+    main_loop, /* reserved by audio_null_ios.c, no persistent main loop on iOS */
+#else
     main_loop_start,
     main_loop_stop,
+#endif
     get_endpoint_ids,
     create_stream,
     release_stream,
     start,
     stop,
     reset,
+#ifdef BCD_IOS_AUDIO_PE
+    timer_loop,
+#endif
     get_render_buffer,
     release_render_buffer,
     get_capture_buffer,

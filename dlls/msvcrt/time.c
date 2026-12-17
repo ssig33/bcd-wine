@@ -783,6 +783,14 @@ __time64_t CDECL _time64(__time64_t *buf)
     FILETIME ft;
     ULONGLONG time;
 
+    /* BCD (from Wine 0497d0ff62f, "msvcrt: Avoid expensive timezone queries from plain
+     * time() calls", by Benjamin Fischer): the seconds come straight from the system
+     * time, the same arithmetic _ftime64 does, without its GetTimeZoneInformation call,
+     * whose answer time() never returned. _ftime64's one lasting effect, the first-use
+     * _tzset, is kept here, so a program that reads _timezone or _daylight after a
+     * time() call finds them set as before (Wine's commit drops that as well). */
+    _tzset_init();
+
     GetSystemTimeAsFileTime(&ft);
     time = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     curtime = time / TICKSPERSEC - SECS_1601_TO_1970;

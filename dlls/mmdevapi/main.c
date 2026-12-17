@@ -16,6 +16,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Modified by BCD on 2026-12-16 for the iOS audio driver. LGPL-2.1-or-later. */
 
 #include <stdarg.h>
 #include <wchar.h>
@@ -211,7 +212,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
             }
             if (lpvReserved) break;
 
-            wine_unix_call( main_loop_stop, NULL );
+            /* The iOS endpoint has no main-loop thread to stop. */
             if (drvs.module_unixlib)
             {
                 __wine_unload_unix_lib( drvs.module );

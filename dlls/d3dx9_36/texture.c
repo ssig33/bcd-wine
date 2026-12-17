@@ -2237,3 +2237,50 @@ HRESULT WINAPI D3DXSHProjectCubeMap(unsigned int order, IDirect3DCubeTexture9 *t
     free(temp);
     return D3D_OK;
 }
+
+/* madeira-bcd: D3DXCreateVolumeTextureFromResourceEx (tools/patch-wine-d3dx9-volume-resource.py):
+ * the resource is loaded and handed to D3DXCreateVolumeTextureFromFileInMemoryEx, as
+ * D3DXCreateTextureFromResourceExW does for 2D textures (GTA IV called it; Wine had a stub). */
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExW(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const WCHAR *resource, UINT width, UINT height, UINT depth, UINT miplevels, DWORD usage,
+        D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mipfilter, D3DCOLOR colorkey,
+        D3DXIMAGE_INFO *srcinfo, PALETTEENTRY *palette, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    HRSRC resinfo;
+    void *buffer;
+    DWORD size;
+
+    TRACE("device %p, srcmodule %p, resource %s, volume_texture %p.\n", device, srcmodule,
+            debugstr_w(resource), volume_texture);
+
+    if (!device || !volume_texture)
+        return D3DERR_INVALIDCALL;
+    if (!(resinfo = FindResourceW(srcmodule, resource, (const WCHAR *)RT_RCDATA)))
+        return D3DXERR_INVALIDDATA;
+    if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))
+        return D3DXERR_INVALIDDATA;
+    return D3DXCreateVolumeTextureFromFileInMemoryEx(device, buffer, size, width, height, depth, miplevels,
+            usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, volume_texture);
+}
+
+HRESULT WINAPI D3DXCreateVolumeTextureFromResourceExA(struct IDirect3DDevice9 *device, HMODULE srcmodule,
+        const char *resource, UINT width, UINT height, UINT depth, UINT miplevels, DWORD usage,
+        D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mipfilter, D3DCOLOR colorkey,
+        D3DXIMAGE_INFO *srcinfo, PALETTEENTRY *palette, struct IDirect3DVolumeTexture9 **volume_texture)
+{
+    HRSRC resinfo;
+    void *buffer;
+    DWORD size;
+
+    TRACE("device %p, srcmodule %p, resource %s, volume_texture %p.\n", device, srcmodule,
+            debugstr_a(resource), volume_texture);
+
+    if (!device || !volume_texture)
+        return D3DERR_INVALIDCALL;
+    if (!(resinfo = FindResourceA(srcmodule, resource, (const char *)RT_RCDATA)))
+        return D3DXERR_INVALIDDATA;
+    if (FAILED(load_resource_into_memory(srcmodule, resinfo, &buffer, &size)))
+        return D3DXERR_INVALIDDATA;
+    return D3DXCreateVolumeTextureFromFileInMemoryEx(device, buffer, size, width, height, depth, miplevels,
+            usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, volume_texture);
+}

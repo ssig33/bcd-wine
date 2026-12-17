@@ -26,6 +26,7 @@
 #endif
 
 #include "config.h"
+#include "../../../../build/madeira_cfg.h"   /* ml1122: before the other Wine headers, which ban strncpy by macro; after config.h, which makedep requires first */
 
 #include <assert.h>
 #include <errno.h>
@@ -56,7 +57,8 @@
 #include <time.h>
 #ifdef __APPLE__
 # include <mach/mach_time.h>
-# include <mach/mach_traps.h>
+# include <mach/mach.h>
+# include <mach/mach_vm.h>
 #endif
 #ifdef HAVE_KQUEUE
 # include <sys/event.h>
@@ -76,6 +78,17 @@
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
 HANDLE keyed_event = 0;
+
+#ifdef WINE_IOS
+/* madeira-bcd (2026-10-24, modified): the keyed event a NULL handle means. Stock Wine creates one per Wine process (start_main_thread) and keeps
+ * its handle in the global above. On iOS every Windows process of a session is a pseudo-process of ONE unix process, so the global holds the
+ * FIRST pseudo-process's handle, a number that means nothing (or another object: STATUS_OBJECT_TYPE_MISMATCH) in a child's handle table.
+ * With env.MADEIRA_KEYED_EVENT_PER_PROCESS = 1 the child creates its own at boot (loader_ios.c) and this returns it; without the switch it
+ * returns the global, the old behaviour. */
+extern HANDLE ios_keyed_event( void );
+#else
+#define ios_keyed_event() keyed_event
+#endif
 int inproc_device_fd = -1;
 
 static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
@@ -202,8 +215,8 @@ static inline int futex_wake_one( const LONG *addr )
 #endif /* __APPLE__ */
 
 /* create a struct security_descriptor and contained information in one contiguous piece of memory */
-unsigned int wine_server_alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
-                                                  data_size_t *ret_len )
+unsigned int alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
+                                      data_size_t *ret_len )
 {
     unsigned int len = sizeof(**ret);
     SID *owner = NULL, *group = NULL;
@@ -546,8 +559,69 @@ struct inproc_sync
 #define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
 #define INPROC_SYNC_CACHE_ENTRIES     128
 
+#ifdef WINE_IOS
+/* iOS-Madeira ml1058: this cache is indexed by HANDLE VALUE, and on iOS every
+ * pseudo-process shares this one copy of ntdll's unix side while owning its own
+ * handle table. One global cache would hand process B the object behind process
+ * A's handle 0x44. Same rule as the fd cache (ml571): one cache per PEB, dropped
+ * when that pseudo-process dies so a recycled PEB address starts clean. */
+struct ios_inproc_cache
+{
+    void *peb;
+    struct inproc_sync *blocks[INPROC_SYNC_CACHE_ENTRIES];
+    struct inproc_sync  initial[INPROC_SYNC_CACHE_BLOCK_SIZE];
+};
+#define IOS_MAX_INPROC_CACHES 64
+static struct ios_inproc_cache *ios_inproc_caches[IOS_MAX_INPROC_CACHES];
+static pthread_mutex_t ios_inproc_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ios_inproc_cache ios_inproc_cache_fallback;
+
+static struct ios_inproc_cache *ios_get_inproc_cache(void)
+{
+    void *peb = NtCurrentTeb()->Peb;
+    struct ios_inproc_cache *c = NULL;
+    int i, free_slot = -1;
+
+    for (i = 0; i < IOS_MAX_INPROC_CACHES; i++)      /* lock-free hit: entries only appear/disappear under the lock */
+    {
+        struct ios_inproc_cache *e = ios_inproc_caches[i];
+        if (e && e->peb == peb) return e;
+    }
+    pthread_mutex_lock( &ios_inproc_cache_lock );
+    for (i = 0; i < IOS_MAX_INPROC_CACHES; i++)
+    {
+        if (ios_inproc_caches[i] && ios_inproc_caches[i]->peb == peb) { c = ios_inproc_caches[i]; break; }
+        if (!ios_inproc_caches[i] && free_slot < 0) free_slot = i;
+    }
+    if (!c && free_slot >= 0 && (c = calloc( 1, sizeof(*c) )))
+    {
+        c->peb = peb;
+        ios_inproc_caches[free_slot] = c;
+    }
+    pthread_mutex_unlock( &ios_inproc_cache_lock );
+    return c ? c : &ios_inproc_cache_fallback;
+}
+
+/* Called when a pseudo-process dies (next to ios_fd_cache_release). The blocks
+ * are deliberately NOT freed: a laggard thread may still be inside a lookup. */
+void ios_inproc_cache_release( void *peb )
+{
+    int i;
+    pthread_mutex_lock( &ios_inproc_cache_lock );
+    for (i = 0; i < IOS_MAX_INPROC_CACHES; i++)
+        if (ios_inproc_caches[i] && ios_inproc_caches[i]->peb == peb)
+        {
+            ios_inproc_caches[i]->peb = (void *)~(uintptr_t)0;   /* never matches again */
+            ios_inproc_caches[i] = NULL;
+        }
+    pthread_mutex_unlock( &ios_inproc_cache_lock );
+}
+#define inproc_sync_cache               (ios_get_inproc_cache()->blocks)
+#define inproc_sync_cache_initial_block (ios_get_inproc_cache()->initial)
+#else
 static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
 static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
+#endif
 
 static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -674,10 +748,17 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
         req->handle = wine_server_obj_handle( handle );
         if (!(ret = wine_server_call( req )))
         {
-            obj_handle_t fd_handle;
             sync->refcount = 1;
+#ifdef WINE_IOS
+            /* ml1058: the descriptor is a pseudo fd handed over in-process; see
+             * build/madsync. Nothing travels over the socket. */
+            sync->fd = madsync_take( GetCurrentProcessId(), wine_server_obj_handle( handle ) );
+            if (sync->fd < 0) ret = STATUS_INVALID_HANDLE;
+#else
+            obj_handle_t fd_handle;
             sync->fd = wine_server_receive_fd( &fd_handle );
             assert( wine_server_ptr_handle(fd_handle) == handle );
+#endif
             sync->access = reply->access;
             sync->type = reply->type;
             sync->closed = 0;
@@ -763,6 +844,10 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
 void close_inproc_sync( HANDLE handle )
 {
     struct inproc_sync *cache;
+
+#ifdef WINE_IOS
+    madeira_fast_close( handle );   /* fastsync's handle -> cell cache, before the madsync test */
+#endif
 
     if (inproc_device_fd < 0) return;
     if ((cache = get_cached_inproc_sync( handle )))
@@ -872,7 +957,7 @@ static NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *inf
 
 static int get_inproc_alert_fd(void)
 {
-    struct thread_data *data = get_thread_data();
+    struct ntdll_thread_data *data = ntdll_get_thread_data();
     obj_handle_t token;
     sigset_t sigset;
     int fd;
@@ -885,8 +970,13 @@ static int get_inproc_alert_fd(void)
         {
             if (!server_call_unlocked( req ))
             {
+#ifdef WINE_IOS
+                (void)token;
+                data->alert_fd = fd = madsync_take( GetCurrentProcessId(), reply->handle );
+#else
                 data->alert_fd = fd = wine_server_receive_fd( &token );
                 assert( token == reply->handle );
+#endif
             }
         }
         SERVER_END_REQ;
@@ -960,6 +1050,898 @@ done:
 }
 
 
+#ifdef WINE_IOS
+
+/***********************************************************************
+ *   Madeira fastsync: the opt-in in-process event and semaphore fast path
+ *
+ * See include/wine/madeira_fastsync.h for the cell protocol.  This half
+ * resolves a handle to its cell once (the get_inproc_sync_fd request, which
+ * is otherwise always STATUS_NOT_IMPLEMENTED here), then sets, resets, takes
+ * and polls the object on the cell.
+ *
+ * Deliberately NOT fast-pathed, because only the server can do them right:
+ * alertable waits, wait-all and every wait on more than one handle,
+ * NtSignalAndWaitForSingleObject, keyed events, PulseEvent (which takes its
+ * event out of the fast path for good), and a set on an object that has a
+ * server-side waiter (the request still goes, as a wake-only opcode).  A fast
+ * wait parks for at most MADEIRA_FASTSYNC_CAP_US (2 ms) and then falls through
+ * to the real server_wait, so APCs, suspension and termination are never
+ * delayed by more than that.
+ *
+ * Off unless MADEIRA_FASTSYNC selects it, and never together with madsync.
+ ***********************************************************************/
+
+#include "wine/madeira_fastsync.h"
+
+#define MADEIRA_FAST_CACHE_SIZE  2048          /* power of two, direct mapped   */
+#define MADEIRA_FAST_SPIN        96            /* isb ladder before parking     */
+#define MADEIRA_FAST_CAP_NS      2000000ull    /* 2 ms default, then the server */
+
+/* The adaptive, time-bounded spin after the isb ladder.  Its budget is
+ * spin_ns * credit / MAX: a timed spin that was satisfied adds
+ * MADEIRA_SPIN_CREDIT_UP, one that had to park subtracts one, so the spin
+ * survives while at least one in three pays off and decays to nothing when
+ * they do not.  At credit 0 one park in MADEIRA_SPIN_PROBE_EVERY still spins
+ * on a small probe budget, and a probe that pays re-arms the credit to a
+ * quarter, so a workload that starts paying again is noticed.  The budget is
+ * clamped to the caller's own relative timeout.  MADEIRA_FASTSYNC_SPIN_US=0
+ * removes the timed phase. */
+#define MADEIRA_FAST_SPIN_NS      40000ull     /* 40 us ceiling, adaptive below */
+#define MADEIRA_SPIN_CREDIT_MAX   64
+#define MADEIRA_SPIN_CREDIT_UP    2
+#define MADEIRA_SPIN_PROBE_EVERY  64u          /* power of two */
+#define MADEIRA_SPIN_PROBE_SHIFT  3u           /* probe budget = ceiling >> this */
+#define MADEIRA_SPIN_CREDIT_REARM (MADEIRA_SPIN_CREDIT_MAX / 4)
+
+/* One zero-timeout poll in MADEIRA_FS_PEEK_EVERY goes to the server even when
+ * the cell could answer it: a thread in a polling loop may make no other
+ * server call, and the server is what delivers a pending system APC.  It also
+ * bounds how long a wrong cache entry could be believed.  One peeked poll in
+ * MADEIRA_FS_PEEK_YIELD yields.  Both powers of two. */
+#define MADEIRA_FS_PEEK_EVERY     16u
+#define MADEIRA_FS_PEEK_YIELD     64u
+
+/* "auto": the wake path arms once the task has issued this many
+ * event/semaphore/single-wait operations inside one 10 s window. */
+#define MADEIRA_FS_AUTO_REQS_DEFAULT  20000u
+#define MADEIRA_FS_AUTO_WINDOW_NS     10000000000ull
+
+/* The watchdog's heartbeat for an INFINITE single-object wait on a cell. */
+#define MADEIRA_FS_WATCH_MS_FIRST   2000u
+#define MADEIRA_FS_WATCH_MS_MAX    60000u
+
+enum
+{
+    MADEIRA_FS_MODE_OFF   = 0,   /* no cells: the upstream client and server  */
+    MADEIRA_FS_MODE_CELLS = 1,   /* server cells + the read-only poll peek    */
+    MADEIRA_FS_MODE_AUTO  = 2,   /* ... and arm the wake path on real traffic */
+    MADEIRA_FS_MODE_ON    = 3    /* ... armed from the first call             */
+};
+
+enum madeira_fast_result
+{
+    MADEIRA_FAST_MISS,    /* not handled at all, run the original path      */
+    MADEIRA_FAST_DONE,    /* handled completely, no server round trip       */
+    MADEIRA_FAST_SERVER   /* cell updated, but the server call is still due */
+};
+
+/* Handle -> cell, learnt lazily and then answered from here.  Direct-mapped on
+ * the handle index; every guest process of this task shares the array, so the
+ * owning process id is part of the key.  `cell == -1' is the negative answer
+ * ("not a fast object"), so a wait on a file or a mutex pays the learn request
+ * once.  Entries are published with a seqlock: writers serialise on
+ * madeira_fast_mutex (only on a miss), readers retry on a changed `seq', and a
+ * stale entry that survives that is still caught by the generation check. */
+struct madeira_fast_entry
+{
+    unsigned int seq;      /* seqlock, odd while being written */
+    unsigned int handle;   /* obj_handle_t value, 0 = empty     */
+    unsigned int pid;      /* owning guest process              */
+    unsigned int access;   /* handle access rights              */
+    unsigned int gen;      /* cell generation when learnt       */
+    unsigned int manual;   /* manual-reset event                */
+    int          cell;     /* cell index, -1 = "no cell"        */
+};
+
+static struct madeira_fast_entry madeira_fast_cache[MADEIRA_FAST_CACHE_SIZE];
+static pthread_mutex_t madeira_fast_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int madeira_fast_mode  = MADEIRA_FS_MODE_OFF;
+static int madeira_fast_on;           /* client wake path active; 0 -> 1 only */
+static int madeira_fast_peek;         /* MADEIRA_FS_POLLPEEK, on with cells   */
+static int madeira_fast_sem;          /* MADEIRA_FASTSYNC_SEM                 */
+static int madeira_fast_ready;        /* the parse has happened               */
+
+static unsigned int madeira_fast_auto_reqs = MADEIRA_FS_AUTO_REQS_DEFAULT;
+static unsigned int madeira_fast_auto_ops;
+static unsigned long long madeira_fast_auto_t0;
+
+static unsigned long long madeira_fast_cap_ns = MADEIRA_FAST_CAP_NS;
+static unsigned long long madeira_fast_spin_ns = MADEIRA_FAST_SPIN_NS;
+static int madeira_fast_spin_credit = MADEIRA_SPIN_CREDIT_MAX;
+static unsigned int madeira_fast_spin_probe_seq;
+static int madeira_desync_logged;
+static int madeira_fast_asked;        /* what MADEIRA_FASTSYNC asked for      */
+static int madeira_fast_announced;
+
+static int madeira_env_is( const char *e, const char *a, const char *b, const char *c )
+{
+    return e && (!strcmp( e, a ) || !strcmp( e, b ) || (c && !strcmp( e, c )));
+}
+
+/* Parse the switches once.  Running it twice on a race is harmless (same
+ * inputs, same outputs); `madeira_fast_ready' only keeps getenv off the hot
+ * path.  Nothing is printed unless fastsync was asked for.
+ *
+ * Exactly one in-process engine per session: when this process was handed
+ * madsync's device, inproc_wait() already answers every wait it can, so the
+ * fast paths stay off whatever MADEIRA_FASTSYNC says (and the server, which
+ * then creates madsync objects, allocates no cells either). */
+static void madeira_fast_parse_env(void)
+{
+    const char *e = getenv( "MADEIRA_FASTSYNC" );   /* off unless 1/on/yes, auto or cells */
+    int mode = MADEIRA_FS_MODE_OFF, asked, peek, sem;
+
+    if (madeira_env_is( e, "1", "on", "yes" )) mode = MADEIRA_FS_MODE_ON;
+    else if (madeira_env_is( e, "auto", "auto", NULL )) mode = MADEIRA_FS_MODE_AUTO;
+    else if (madeira_env_is( e, "cells", "cells", NULL )) mode = MADEIRA_FS_MODE_CELLS;
+    asked = mode;
+    if (inproc_device_fd >= 0) mode = MADEIRA_FS_MODE_OFF;
+
+    e = getenv( "MADEIRA_FS_POLLPEEK" );   /* 0: no local answer to zero-timeout polls */
+    peek = mode != MADEIRA_FS_MODE_OFF && !madeira_env_is( e, "0", "off", "no" );
+    e = getenv( "MADEIRA_FASTSYNC_SEM" );   /* 1: semaphores use cells too (off by default) */
+    sem = mode != MADEIRA_FS_MODE_OFF && madeira_env_is( e, "1", "on", "yes" );
+
+    if ((e = getenv( "MADEIRA_FASTSYNC_CAP_US" )))   /* longest fast park before server_wait, 50..50000 us (2000) */
+    {
+        unsigned long us = strtoul( e, NULL, 10 );
+        if (us < 50) us = 50;
+        if (us > 50000) us = 50000;
+        madeira_fast_cap_ns = (unsigned long long)us * 1000;
+    }
+    if ((e = getenv( "MADEIRA_FS_AUTO_REQS" )))   /* auto: operations in 10 s that arm the wake path (20000, min 1000) */
+    {
+        unsigned long n = strtoul( e, NULL, 10 );
+        if (n < 1000) n = 1000;
+        madeira_fast_auto_reqs = (unsigned int)n;
+    }
+    if ((e = getenv( "MADEIRA_FASTSYNC_SPIN_US" )))   /* adaptive spin ceiling, 0..1000 us (40); 0 = none */
+    {
+        unsigned long us = strtoul( e, NULL, 10 );
+        if (us > 1000) us = 1000;
+        madeira_fast_spin_ns = (unsigned long long)us * 1000;
+    }
+
+    __atomic_store_n( &madeira_fast_peek, peek, __ATOMIC_RELAXED );
+    __atomic_store_n( &madeira_fast_sem, sem, __ATOMIC_RELAXED );
+    __atomic_store_n( &madeira_fast_on, mode == MADEIRA_FS_MODE_ON ? 1 : 0, __ATOMIC_RELAXED );
+    __atomic_store_n( &madeira_fast_mode, mode, __ATOMIC_RELAXED );
+    __atomic_store_n( &madeira_fast_asked, asked, __ATOMIC_RELAXED );
+    __atomic_store_n( &madeira_fast_ready, 1, __ATOMIC_RELEASE );
+}
+
+static inline void madeira_fast_init(void)
+{
+    if (!__atomic_load_n( &madeira_fast_ready, __ATOMIC_ACQUIRE )) madeira_fast_parse_env();
+}
+
+/* One line, once per app run, and only when fastsync was asked for.  Wine's
+ * debug output needs a TEB and threads created outside Wine can reach these
+ * entry points, so it waits for a Wine thread (process init calls it too). */
+static void madeira_fast_announce(void)
+{
+    int mode;
+
+    madeira_fast_init();
+    if (__atomic_load_n( &madeira_fast_asked, __ATOMIC_RELAXED ) == MADEIRA_FS_MODE_OFF) return;
+    if (!NtCurrentTeb() || __atomic_exchange_n( &madeira_fast_announced, 1, __ATOMIC_RELAXED )) return;
+    mode = __atomic_load_n( &madeira_fast_mode, __ATOMIC_RELAXED );
+    if (mode == MADEIRA_FS_MODE_OFF)
+        ERR( "[fastsync] not started: madsync owns in-process synchronisation in this session "
+             "(madeira.cfg inproc-sync = 0 selects fastsync)\n" );
+    else
+        ERR( "[fastsync] mode=%s peek=%s sem=%s cells=%u cap=%uus spin=%lluus auto=%u/10s\n",
+             mode == MADEIRA_FS_MODE_CELLS ? "cells" : mode == MADEIRA_FS_MODE_AUTO ? "auto" : "on",
+             madeira_fast_peek ? "on" : "off", madeira_fast_sem ? "on" : "off",
+             (unsigned int)MADEIRA_SYNC_CELLS, (unsigned int)(madeira_fast_cap_ns / 1000),
+             madeira_fast_spin_ns / 1000, madeira_fast_auto_reqs );
+}
+
+/* "does the server keep state in a cell we may READ" */
+static inline int madeira_fast_cells_enabled(void)
+{
+    madeira_fast_init();
+    return __atomic_load_n( &madeira_fast_mode, __ATOMIC_RELAXED ) > MADEIRA_FS_MODE_OFF;
+}
+
+/* "may this call touch a SEMAPHORE cell at all" */
+static inline int madeira_fast_sem_enabled(void)
+{
+    madeira_fast_init();
+    return __atomic_load_n( &madeira_fast_sem, __ATOMIC_RELAXED );
+}
+
+/* CLOCK_UPTIME_RAW, the clock the park's OS_CLOCK_MACH_ABSOLUTE_TIME counts
+ * (it does not advance while the device sleeps, so a park is never charged
+ * for sleep time).  clock_gettime_nsec_np() reports failure as 0. */
+static inline unsigned long long madeira_now_ns(void)
+{
+    unsigned long long ns = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+
+    if (ns) return ns;
+    {
+        static mach_timebase_info_data_t tb;
+        if (!tb.denom) mach_timebase_info( &tb );
+        return mach_absolute_time() * tb.numer / tb.denom;
+    }
+}
+
+/* The "auto" rule: count the operations the wake path would take off the
+ * server and arm it once they pass the threshold inside one window.  Task-wide
+ * and one way only: there is no disarm, because a parked fast waiter would
+ * have to be told.  The clock is read once per 256 operations. */
+static void madeira_fast_auto_check( unsigned int ops )
+{
+    unsigned long long now = madeira_now_ns();
+    unsigned long long t0 = __atomic_load_n( &madeira_fast_auto_t0, __ATOMIC_RELAXED );
+
+    if (!t0 || now - t0 >= MADEIRA_FS_AUTO_WINDOW_NS)
+    {
+        /* first window, or the last one ended below the threshold */
+        if (__atomic_compare_exchange_n( &madeira_fast_auto_t0, &t0, now, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+            __atomic_store_n( &madeira_fast_auto_ops, 0, __ATOMIC_RELAXED );
+        return;
+    }
+    if (ops < madeira_fast_auto_reqs) return;
+    if (__atomic_exchange_n( &madeira_fast_on, 1, __ATOMIC_RELAXED )) return;
+    if (NtCurrentTeb())
+        ERR( "[fastsync] wake path armed after %u operations in %llums (auto, threshold %u per 10 s)\n",
+             ops, (now - t0) / 1000000ull, madeira_fast_auto_reqs );
+}
+
+/* "may this call take a token, park, or publish a wake" -- the client half.
+ * In auto mode, a call that is refused counts towards arming. */
+static inline int madeira_fastsync_enabled(void)
+{
+    unsigned int ops;
+
+    madeira_fast_init();
+    if (__atomic_load_n( &madeira_fast_on, __ATOMIC_RELAXED )) return 1;
+    if (__atomic_load_n( &madeira_fast_mode, __ATOMIC_RELAXED ) != MADEIRA_FS_MODE_AUTO) return 0;
+    ops = __atomic_add_fetch( &madeira_fast_auto_ops, 1, __ATOMIC_RELAXED );
+    if (!(ops & 255)) madeira_fast_auto_check( ops );
+    return 0;
+}
+
+/* The same question without counting towards "auto" (for a caller that has
+ * already asked once for this operation). */
+static inline int madeira_fast_armed(void)
+{
+    madeira_fast_init();
+    return __atomic_load_n( &madeira_fast_on, __ATOMIC_RELAXED );
+}
+
+static inline unsigned long long madeira_fast_spin_budget_ns( const LARGE_INTEGER *timeout,
+                                                              int *is_probe )
+{
+    int credit;
+    unsigned long long ns;
+
+    *is_probe = 0;
+    if (!madeira_fast_spin_ns) return 0;
+    credit = __atomic_load_n( &madeira_fast_spin_credit, __ATOMIC_RELAXED );
+    if (credit <= 0)
+    {
+        unsigned seq = __atomic_fetch_add( &madeira_fast_spin_probe_seq, 1, __ATOMIC_RELAXED );
+
+        if (seq & (MADEIRA_SPIN_PROBE_EVERY - 1)) return 0;
+        ns = madeira_fast_spin_ns >> MADEIRA_SPIN_PROBE_SHIFT;
+        if (!ns) return 0;
+        *is_probe = 1;
+    }
+    else
+    {
+        if (credit > MADEIRA_SPIN_CREDIT_MAX) credit = MADEIRA_SPIN_CREDIT_MAX;
+        ns = madeira_fast_spin_ns * (unsigned)credit / MADEIRA_SPIN_CREDIT_MAX;
+    }
+    /* never spin past the caller's own relative timeout */
+    if (timeout && timeout->QuadPart < 0 &&
+        (unsigned long long)(-timeout->QuadPart) * 100 < ns)
+        ns = (unsigned long long)(-timeout->QuadPart) * 100;
+    return ns;
+}
+
+static inline void madeira_fast_spin_credit_add( int delta )
+{
+    int c = __atomic_add_fetch( &madeira_fast_spin_credit, delta, __ATOMIC_RELAXED );
+    if (c > MADEIRA_SPIN_CREDIT_MAX)
+        __atomic_store_n( &madeira_fast_spin_credit, MADEIRA_SPIN_CREDIT_MAX, __ATOMIC_RELAXED );
+    else if (c < 0)
+        __atomic_store_n( &madeira_fast_spin_credit, 0, __ATOMIC_RELAXED );
+}
+
+static inline unsigned int madeira_fast_pid(void)
+{
+    TEB *teb = NtCurrentTeb();
+    return teb ? (unsigned int)(ULONG_PTR)teb->ClientId.UniqueProcess : 0;
+}
+
+/* The seqlock write side.  The release FENCE after the odd marker is what
+ * keeps the data stores from becoming visible before it; a release store
+ * alone orders only what precedes it. */
+static void madeira_fast_publish( struct madeira_fast_entry *e, unsigned int handle,
+                                  unsigned int pid, int cell, unsigned int gen,
+                                  unsigned int access, unsigned int manual )
+{
+    sigset_t sigset;
+    unsigned int s;
+
+    server_enter_uninterrupted_section( &madeira_fast_mutex, &sigset );
+    s = __atomic_load_n( &e->seq, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->seq, s + 1, __ATOMIC_RELAXED );   /* odd: writing */
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &e->handle, handle, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->pid,    pid,    __ATOMIC_RELAXED );
+    __atomic_store_n( &e->cell,   cell,   __ATOMIC_RELAXED );
+    __atomic_store_n( &e->gen,    gen,    __ATOMIC_RELAXED );
+    __atomic_store_n( &e->access, access, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->manual, manual, __ATOMIC_RELAXED );
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &e->seq, s + 2, __ATOMIC_RELAXED );   /* even: readable */
+    server_leave_uninterrupted_section( &madeira_fast_mutex, &sigset );
+}
+
+/* The eviction itself; the caller owns madeira_fast_mutex. */
+static void madeira_fast_evict_locked( struct madeira_fast_entry *e )
+{
+    unsigned int s = __atomic_load_n( &e->seq, __ATOMIC_RELAXED );
+
+    __atomic_store_n( &e->seq, s + 1, __ATOMIC_RELAXED );
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &e->handle, 0u, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->pid,    0u, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->cell,   -1, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->gen,    0u, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->access, 0u, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->manual, 0u, __ATOMIC_RELAXED );
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &e->seq, s + 2, __ATOMIC_RELAXED );
+}
+
+/* Drop a handle from the cache.  Called from close_inproc_sync(), i.e. on
+ * every NtClose, DUPLICATE_CLOSE_SOURCE and APC-side close, ignoring the pid:
+ * a close of a colliding handle value in another process only forces a re-learn. */
+void madeira_fast_close( HANDLE handle )
+{
+    unsigned int h = wine_server_obj_handle( handle );
+    struct madeira_fast_entry *e;
+    sigset_t sigset;
+
+    if (!h || __atomic_load_n( &madeira_fast_mode, __ATOMIC_RELAXED ) <= MADEIRA_FS_MODE_OFF) return;
+    e = &madeira_fast_cache[(h >> 2) & (MADEIRA_FAST_CACHE_SIZE - 1)];
+
+    server_enter_uninterrupted_section( &madeira_fast_mutex, &sigset );
+    if (__atomic_load_n( &e->handle, __ATOMIC_RELAXED ) == h)
+        madeira_fast_evict_locked( e );
+    server_leave_uninterrupted_section( &madeira_fast_mutex, &sigset );
+}
+
+/* A process that dies leaves its positive entries behind (nothing closes its
+ * handles on this side), and the server reissues process ids, so a later
+ * process could match (handle, pid) against a live cell of an unrelated
+ * object.  Called once from the new process's init, when it owns no handles
+ * yet: every entry carrying its pid is a ghost. */
+void madeira_fast_flush_pid(void)
+{
+    unsigned int pid;
+    sigset_t sigset;
+    int i;
+
+    /* this runs on the new process's first thread, after the server has told
+     * it whether madsync is on, so it is also where the policy line is logged */
+    madeira_fast_announce();
+    if (__atomic_load_n( &madeira_fast_mode, __ATOMIC_RELAXED ) <= MADEIRA_FS_MODE_OFF) return;
+    if (!(pid = madeira_fast_pid())) return;
+    server_enter_uninterrupted_section( &madeira_fast_mutex, &sigset );
+    for (i = 0; i < MADEIRA_FAST_CACHE_SIZE; i++)
+    {
+        struct madeira_fast_entry *e = &madeira_fast_cache[i];
+
+        if (__atomic_load_n( &e->handle, __ATOMIC_RELAXED ) &&
+            __atomic_load_n( &e->pid, __ATOMIC_RELAXED ) == pid)
+            madeira_fast_evict_locked( e );
+    }
+    server_leave_uninterrupted_section( &madeira_fast_mutex, &sigset );
+}
+
+/* Returns the cell for `handle', or NULL for "use the server".  `access' is
+ * the right the caller needs; without it we return NULL so the slow path
+ * produces the real STATUS_ACCESS_DENIED.  *gen_out is the generation the
+ * answer is valid for; a caller that blocks must re-check it. */
+static struct madeira_sync_cell *madeira_fast_lookup( HANDLE handle, ACCESS_MASK access,
+                                                      unsigned int *manual, unsigned int *gen_out,
+                                                      unsigned int *kind_out )
+{
+    unsigned int h = wine_server_obj_handle( handle );
+    unsigned int pid = madeira_fast_pid();
+    struct madeira_fast_entry *e;
+    unsigned int s1, s2, gen = 0, acc = 0, man = 0, type = 0, kind;
+    struct madeira_sync_cell *cell;
+    unsigned int ret;
+    int idx;
+
+    if (!h || is_pseudo_handle( handle )) return NULL;
+    /* A thread without a Wine TEB reports pid 0; caching under it would put
+     * every such thread of every process into one namespace. */
+    if (!pid) return NULL;
+    e = &madeira_fast_cache[(h >> 2) & (MADEIRA_FAST_CACHE_SIZE - 1)];
+
+    s1 = __atomic_load_n( &e->seq, __ATOMIC_ACQUIRE );
+    if (!(s1 & 1) &&
+        __atomic_load_n( &e->handle, __ATOMIC_RELAXED ) == h &&
+        __atomic_load_n( &e->pid, __ATOMIC_RELAXED ) == pid)
+    {
+        idx = __atomic_load_n( &e->cell,   __ATOMIC_RELAXED );
+        gen = __atomic_load_n( &e->gen,    __ATOMIC_RELAXED );
+        acc = __atomic_load_n( &e->access, __ATOMIC_RELAXED );
+        man = __atomic_load_n( &e->manual, __ATOMIC_RELAXED );
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        s2 = __atomic_load_n( &e->seq, __ATOMIC_ACQUIRE );
+        if (s1 == s2)
+        {
+            if (idx < 0) return NULL;                       /* known: no cell */
+            if ((acc & access) != access) return NULL;
+            cell = &madeira_sync_cells[idx];
+            if (MADEIRA_SG_GEN( __atomic_load_n( &cell->sg, __ATOMIC_ACQUIRE ) ) == gen)
+            {
+                /* the kind is immutable for this generation, and the load
+                 * above is the proof the generation is still ours */
+                kind = madeira_cell_kind( cell );
+                if (kind == MADEIRA_CELL_KIND_SEM && !madeira_fast_sem_enabled()) return NULL;
+                *manual = man;
+                *gen_out = gen;
+                *kind_out = kind;
+                return cell;
+            }
+        }
+    }
+
+    /* Learn it: one request per handle. */
+    SERVER_START_REQ( get_inproc_sync_fd )
+    {
+        req->handle = h;
+        if (!(ret = wine_server_call( req )))
+        {
+            type = reply->type;
+            acc  = reply->access;
+        }
+    }
+    SERVER_END_REQ;
+    if (ret)
+    {
+        /* STATUS_NOT_IMPLEMENTED is "no in-process sync for that object".  A
+         * negative entry can only ever send a caller to the server, so it
+         * needs no invalidation guarantees.  Any other status (a bad handle)
+         * stays uncached so the caller's slow path raises the real error. */
+        if (ret == STATUS_NOT_IMPLEMENTED) madeira_fast_publish( e, h, pid, -1, 0, 0, 0 );
+        return NULL;
+    }
+
+    idx = MADEIRA_FAST_REPLY_IDX( type );
+    /* the index comes off the wire: never trust one the table cannot hold */
+    if (!(type & MADEIRA_FAST_REPLY_FLAG) || idx >= MADEIRA_SYNC_CELLS)
+    {
+        madeira_fast_publish( e, h, pid, -1, 0, acc, 0 );
+        return NULL;
+    }
+    man  = !!(type & MADEIRA_FAST_REPLY_MANUAL);
+    cell = &madeira_sync_cells[idx];
+    /* the handle we hold pins the object, which pins the cell */
+    gen  = MADEIRA_SG_GEN( __atomic_load_n( &cell->sg, __ATOMIC_ACQUIRE ) );
+    madeira_fast_publish( e, h, pid, idx, gen, acc, man );
+
+    if ((acc & access) != access) return NULL;
+    kind = madeira_cell_kind( cell );
+    if (kind == MADEIRA_CELL_KIND_SEM && !madeira_fast_sem_enabled()) return NULL;
+    *kind_out = kind;
+    *manual = man;
+    *gen_out = gen;
+    return cell;
+}
+
+/* "is this still the cell we were told about?" -- for the places that need
+ * the question on its own: across a park, and in the watchdog. */
+static inline int madeira_cell_alive( const struct madeira_sync_cell *cell, unsigned int gen )
+{
+    return MADEIRA_SG_GEN( __atomic_load_n( &cell->sg, __ATOMIC_ACQUIRE ) ) == gen;
+}
+
+/* Take the token if there is one.  A manual-reset event is never consumed;
+ * an auto-reset one and a semaphore are consumed by a CAS that carries the
+ * generation, so a token can never be taken out of a recycled cell. */
+static inline int madeira_fast_try( struct madeira_sync_cell *cell, unsigned int manual,
+                                    unsigned int gen, unsigned int kind )
+{
+    uint64_t sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+
+    if (MADEIRA_SG_GEN( sg ) != gen) return 0;
+    if (kind == MADEIRA_CELL_KIND_SEM)
+    {
+        /* a concurrent release changes the word without invalidating our
+         * claim to a token, so a lost CAS retries rather than reporting
+         * "not signaled" */
+        for (;;)
+        {
+            int cur = MADEIRA_SG_STATE( sg );
+
+            if (cur <= 0) return 0;              /* empty, or DISABLED */
+            if (__atomic_compare_exchange_n( &cell->sg, &sg,
+                                             MADEIRA_SG( gen, cur - 1 ), 0,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+                return 1;
+            if (MADEIRA_SG_GEN( sg ) != gen) return 0;   /* recycled under us */
+        }
+    }
+    if (MADEIRA_SG_STATE( sg ) != MADEIRA_CELL_SET) return 0;
+    if (manual) return 1;
+    return __atomic_compare_exchange_n( &cell->sg, &sg,
+                                        MADEIRA_SG( gen, MADEIRA_CELL_RESET ), 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
+}
+
+/* NtReleaseSemaphore's arithmetic on the cell.  The overflow rule is
+ * release_semaphore()'s: count + n must not pass max (`smax' is immutable and
+ * published before the generation).  On overflow nothing changes and
+ * *previous is not written, as on the server path. */
+static enum madeira_fast_result madeira_fast_sem_release( HANDLE handle, ULONG count,
+                                                          ULONG *previous, unsigned int *status )
+{
+    struct madeira_sync_cell *cell;
+    unsigned int manual = 0, gen = 0, kind = 0, max;
+    uint64_t sg;
+    int cur;
+
+    *status = STATUS_SUCCESS;
+    if (!madeira_fastsync_enabled() || !madeira_fast_sem_enabled()) return MADEIRA_FAST_MISS;
+    if (!(cell = madeira_fast_lookup( handle, SEMAPHORE_MODIFY_STATE, &manual, &gen, &kind )))
+        return MADEIRA_FAST_MISS;
+    if (kind != MADEIRA_CELL_KIND_SEM) return MADEIRA_FAST_MISS;
+
+    max = __atomic_load_n( &cell->smax, __ATOMIC_RELAXED );
+    if (!max || max > 0x7fffffffu) return MADEIRA_FAST_MISS;
+
+    for (;;)
+    {
+        sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+        if (MADEIRA_SG_GEN( sg ) != gen) return MADEIRA_FAST_MISS;
+        cur = MADEIRA_SG_STATE( sg );
+        if (cur < 0) return MADEIRA_FAST_MISS;                 /* DISABLED */
+        if (count > max || (unsigned int)cur + count > max)
+        {
+            *status = STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+            return MADEIRA_FAST_DONE;                          /* no state change */
+        }
+        if (__atomic_compare_exchange_n( &cell->sg, &sg,
+                                         MADEIRA_SG( gen, cur + (int)count ), 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+            break;
+    }
+    if (previous) *previous = (ULONG)cur;
+
+    /* Dekker pairing (2): wake one for a single token, all for a burst; a
+     * waiter woken with nothing left for it re-parks. */
+    if (count && __atomic_load_n( &cell->waiters, __ATOMIC_SEQ_CST ))
+        madeira_fast_wake( madeira_cell_futex( cell ), count > 1 );
+
+    /* Dekker pairing (1): the server must re-run its own queue, with a
+     * release of ZERO; releasing again here would mint a second set of
+     * tokens out of one ReleaseSemaphore. */
+    if (count && __atomic_load_n( &cell->srv_waiters, __ATOMIC_SEQ_CST ))
+        return MADEIRA_FAST_SERVER;
+    return MADEIRA_FAST_DONE;
+}
+
+/* NtSetEvent / NtResetEvent. */
+static enum madeira_fast_result madeira_fast_event_op( HANDLE handle, int set, LONG *prev_state )
+{
+    struct madeira_sync_cell *cell;
+    unsigned int manual = 0, gen = 0, kind = 0;
+    int want = set ? MADEIRA_CELL_SET : MADEIRA_CELL_RESET;
+    int prev;
+
+    if (!madeira_fastsync_enabled()) return MADEIRA_FAST_MISS;
+    if (!(cell = madeira_fast_lookup( handle, EVENT_MODIFY_STATE, &manual, &gen, &kind )))
+        return MADEIRA_FAST_MISS;
+    /* NtSetEvent on a semaphore handle is a type error the server raises */
+    if (kind != MADEIRA_CELL_KIND_EVENT) return MADEIRA_FAST_MISS;
+
+    for (;;)
+    {
+        /* The generation is tested in the same load as the state and carried
+         * into the CAS, so a recycle in between cannot let this store land
+         * on another event. */
+        uint64_t sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+
+        if (MADEIRA_SG_GEN( sg ) != gen) return MADEIRA_FAST_MISS;
+        prev = MADEIRA_SG_STATE( sg );
+        if (prev == MADEIRA_CELL_DISABLED) return MADEIRA_FAST_MISS;  /* pulsed, or freed */
+        /* CLAIMED: the server is between signaled() and satisfied(), whose
+         * unconditional RESET would swallow a CAS CLAIMED->SET.  The server
+         * cannot run a request in between, so the request is exactly right. */
+        if (prev == MADEIRA_CELL_CLAIMED) return MADEIRA_FAST_MISS;
+        if (prev == want) break;                                      /* no transition */
+        if (__atomic_compare_exchange_n( &cell->sg, &sg, MADEIRA_SG( gen, want ), 0,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) break;
+    }
+    if (prev_state) *prev_state = (prev != MADEIRA_CELL_RESET);
+
+    /* a reset releases nobody, so it is complete here, server included */
+    if (!set) return MADEIRA_FAST_DONE;
+
+    if (__atomic_load_n( &cell->waiters, __ATOMIC_SEQ_CST ))
+        madeira_fast_wake( madeira_cell_futex( cell ), manual );
+
+    /* the caller then sends MADEIRA_EVENT_OP_WAKE, never a second SET_EVENT */
+    if (__atomic_load_n( &cell->srv_waiters, __ATOMIC_SEQ_CST )) return MADEIRA_FAST_SERVER;
+    return MADEIRA_FAST_DONE;
+}
+
+/* The read-only zero-timeout answer ("poll peek").  It only ever answers
+ * "not signaled", which transfers no token and writes no memory, and only
+ * when the cell -- the server's own state -- reads RESET with our generation
+ * in the same load.  SET, CLAIMED, DISABLED and every doubt go to the server,
+ * and so does one poll in MADEIRA_FS_PEEK_EVERY.  The budget is per thread. */
+static inline int madeira_peek_budget(void)
+{
+    static __thread unsigned int streak;
+    unsigned int s = ++streak;
+
+    /* the yield test is independent of the server test: both periods are
+     * powers of two, so testing the server one first would put every yield
+     * on a poll that went to the server anyway */
+    if (!(s & (MADEIRA_FS_PEEK_YIELD - 1))) NtYieldExecution();
+    return (s & (MADEIRA_FS_PEEK_EVERY - 1)) != 0;    /* 0 = send this one to the server */
+}
+
+static inline int madeira_peek_cell( struct madeira_sync_cell *cell, unsigned int gen )
+{
+    uint64_t sg;
+
+    if (!__atomic_load_n( &madeira_fast_peek, __ATOMIC_RELAXED )) return 0;
+    if (!madeira_peek_budget()) return 0;
+    sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+    if (MADEIRA_SG_GEN( sg ) != gen) return 0;
+    /* RESET (0) is also "the count is empty" for a semaphore cell */
+    return MADEIRA_SG_STATE( sg ) == MADEIRA_CELL_RESET;
+}
+
+/* A single-handle, non-alertable, non-wait-all wait.
+ *
+ * Returns STATUS_SUCCESS when satisfied with no server call, STATUS_TIMEOUT
+ * when a zero-timeout poll was answered from the cell, or
+ * STATUS_NOT_IMPLEMENTED for "fall through to server_wait", in which case
+ * *fallback is the timeout to use from here (a relative timeout less what was
+ * spent here, so the total wait is unchanged). */
+static NTSTATUS madeira_fast_wait( HANDLE handle, const LARGE_INTEGER *timeout,
+                                   const LARGE_INTEGER **fallback, LARGE_INTEGER *store )
+{
+    struct madeira_sync_cell *cell;
+    unsigned int manual = 0, gen = 0, kind = 0;
+    unsigned long long t0, spent = 0, budget_ns;
+    int i, st, rounds;
+
+    *fallback = timeout;
+    if (!madeira_fastsync_enabled())
+    {
+        /* wake path off: the read-only peek is the only thing allowed here */
+        if (timeout && !timeout->QuadPart && madeira_fast_cells_enabled() &&
+            __atomic_load_n( &madeira_fast_peek, __ATOMIC_RELAXED ) &&
+            (cell = madeira_fast_lookup( handle, SYNCHRONIZE, &manual, &gen, &kind )) &&
+            madeira_peek_cell( cell, gen ))
+            return STATUS_TIMEOUT;
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if (!(cell = madeira_fast_lookup( handle, SYNCHRONIZE, &manual, &gen, &kind )))
+        return STATUS_NOT_IMPLEMENTED;
+
+    if (madeira_fast_try( cell, manual, gen, kind )) return STATUS_SUCCESS;
+
+    /* A zero timeout is a state query; only the RESET answer may be given
+     * here (an auto-reset token somebody else took first is the server's to
+     * report). */
+    if (timeout && !timeout->QuadPart)
+        return madeira_peek_cell( cell, gen ) ? STATUS_TIMEOUT : STATUS_NOT_IMPLEMENTED;
+
+    for (i = 0; i < MADEIRA_FAST_SPIN; i++)
+    {
+        __asm__ __volatile__( "isb" ::: "memory" );
+        if (madeira_fast_try( cell, manual, gen, kind )) return STATUS_SUCCESS;
+    }
+
+    /* the adaptive, time-bounded spin; the clock is read once per block */
+    {
+        int spin_probe = 0;
+        unsigned long long spin_ns = madeira_fast_spin_budget_ns( timeout, &spin_probe );
+
+        if (spin_ns)
+        {
+            unsigned long long s0 = madeira_now_ns();
+            for (;;)
+            {
+                for (i = 0; i < MADEIRA_FAST_SPIN; i++)
+                {
+                    __asm__ __volatile__( "isb" ::: "memory" );
+                    if (madeira_fast_try( cell, manual, gen, kind ))
+                    {
+                        madeira_fast_spin_credit_add( spin_probe ? MADEIRA_SPIN_CREDIT_REARM
+                                                                 : MADEIRA_SPIN_CREDIT_UP );
+                        return STATUS_SUCCESS;
+                    }
+                }
+                if (!madeira_cell_alive( cell, gen )) break;   /* recycled: stop */
+                if (madeira_now_ns() - s0 >= spin_ns) break;
+            }
+            madeira_fast_spin_credit_add( -1 );
+        }
+    }
+
+    /* never park past the caller's own relative timeout */
+    budget_ns = madeira_fast_cap_ns;
+    if (timeout && timeout->QuadPart < 0 &&
+        (unsigned long long)(-timeout->QuadPart) * 100 < budget_ns)
+        budget_ns = (unsigned long long)(-timeout->QuadPart) * 100;
+
+    /* `rounds' bounds the loop independently of the clock, so a clock that
+     * stops or jumps cannot turn it into an unbounded spin. */
+    t0 = madeira_now_ns();
+    for (rounds = 0; rounds < 64; rounds++)
+    {
+        spent = madeira_now_ns() - t0;
+        if (spent >= budget_ns) break;
+
+        __atomic_add_fetch( &cell->waiters, 1, __ATOMIC_SEQ_CST );
+        {
+            /* one load answers "still mine" and "what state"; on a mismatch
+             * leave `waiters' alone (it belongs to the new occupant now) */
+            uint64_t sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+
+            if (MADEIRA_SG_GEN( sg ) != gen) break;
+            st = MADEIRA_SG_STATE( sg );
+        }
+        /* the value is re-tested inside the syscall */
+        if (st == MADEIRA_CELL_RESET)
+            madeira_fast_park( madeira_cell_futex( cell ), MADEIRA_CELL_RESET, budget_ns - spent );
+
+        /* The park is the one unbounded pause: the event can be destroyed and
+         * its cell handed to a new object meanwhile.  Consuming the new
+         * occupant's token, or paying back a `waiters' count the allocator has
+         * already zeroed, would both be wrong -- hand the wait to the server. */
+        if (!madeira_cell_alive( cell, gen )) break;
+        __atomic_sub_fetch( &cell->waiters, 1, __ATOMIC_SEQ_CST );
+
+        /* DISABLED or CLAIMED: queue with the server.  A semaphore has no
+         * CLAIMED (2 is a count), only the negative state means "server". */
+        if (kind == MADEIRA_CELL_KIND_SEM)
+        {
+            if (st < 0) break;
+        }
+        else if (st != MADEIRA_CELL_RESET && st != MADEIRA_CELL_SET) break;
+        if (madeira_fast_try( cell, manual, gen, kind )) return STATUS_SUCCESS;
+    }
+
+    if (timeout && timeout->QuadPart < 0)
+    {
+        /* This function can only have consumed budget_ns of the caller's
+         * wait, so charge at most that: clock overshoot must never drive the
+         * remainder to 0, which server_wait treats as a poll. */
+        long long left;
+
+        spent = madeira_now_ns() - t0;
+        if (spent > budget_ns) spent = budget_ns;
+        left = -timeout->QuadPart - (long long)(spent / 100);
+        store->QuadPart = (left > 0) ? -left : 0;
+        *fallback = store;
+    }
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+/* THE WATCHDOG.  A fast wait parks for at most the cap and then waits in the
+ * server, so a hang can only live in server_wait.  The one incoherence either
+ * side can observe is "the server says NOT signaled while the cell says
+ * signaled", a token nobody can collect.  An INFINITE wait on a cell object
+ * therefore waits in slices (2 s, x4 up to a minute) and, when a slice
+ * expires with the cell signalled, asks the server again with a zero timeout,
+ * which satisfies the wait if nothing is wrong.  Only "server says no AND the
+ * cell still says yes" demotes that one object to the server path for good
+ * (the PulseEvent route), logged once.  Every slice is an ordinary server_wait
+ * with the caller's flags, so user APCs still come back unchanged. */
+static void madeira_fast_demote( HANDLE handle, unsigned int kind )
+{
+    SERVER_START_REQ( event_op )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->op     = (kind == MADEIRA_CELL_KIND_SEM) ? MADEIRA_SEM_OP_DISABLE
+                                                      : MADEIRA_EVENT_OP_DISABLE;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    madeira_fast_close( handle );   /* forget the cell; the next learn says -1 */
+}
+
+/* Returns a status for the caller, or STATUS_NOT_IMPLEMENTED for "keep waiting". */
+static unsigned int madeira_fast_watchdog_check( HANDLE handle, unsigned int flags,
+                                                 const union select_op *op, data_size_t size )
+{
+    struct madeira_sync_cell *cell;
+    unsigned int manual = 0, gen = 0, kind = 0, ret;
+    LARGE_INTEGER zero;
+    uint64_t sg;
+    int st, st2;
+
+    if (!(cell = madeira_fast_lookup( handle, SYNCHRONIZE, &manual, &gen, &kind )))
+        return STATUS_NOT_IMPLEMENTED;             /* not a cell object any more */
+
+    sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+    if (MADEIRA_SG_GEN( sg ) != gen) return STATUS_NOT_IMPLEMENTED;
+    st = MADEIRA_SG_STATE( sg );
+    if (!madeira_cell_signalled( kind, manual, st )) return STATUS_NOT_IMPLEMENTED;
+
+    /* second opinion, and the cure if there is nothing wrong */
+    zero.QuadPart = 0;
+    ret = server_wait( op, size, flags, &zero );
+    if (ret != STATUS_TIMEOUT) return ret;
+
+    sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+    st2 = MADEIRA_SG_STATE( sg );
+    if (MADEIRA_SG_GEN( sg ) != gen) return STATUS_NOT_IMPLEMENTED;
+    if (!madeira_cell_signalled( kind, manual, st2 )) return STATUS_NOT_IMPLEMENTED;
+
+    if (!__atomic_exchange_n( &madeira_desync_logged, 1, __ATOMIC_RELAXED ))
+        ERR( "[fastsync] desync: handle=%p kind=%s cell=%d state=%d/%d waiters=%d srv_waiters=%d; "
+             "the server reports it not signaled while the cell says signaled, so this object "
+             "now uses the server path only\n",
+             handle, kind == MADEIRA_CELL_KIND_SEM ? "sem" : "event",
+             (int)(cell - madeira_sync_cells), st, st2,
+             __atomic_load_n( &cell->waiters, __ATOMIC_RELAXED ),
+             __atomic_load_n( &cell->srv_waiters, __ATOMIC_RELAXED ) );
+
+    madeira_fast_demote( handle, kind );
+    return STATUS_NOT_IMPLEMENTED;                 /* re-wait, now on the server */
+}
+
+/* The INFINITE single-object wait with a heartbeat; only while the wake path
+ * is live.  A wait on anything that is not a cell object (answered from the
+ * negative cache) keeps the plain infinite wait. */
+static unsigned int madeira_fast_watched_wait( const union select_op *op, data_size_t size,
+                                               unsigned int flags, HANDLE handle )
+{
+    unsigned int ms = MADEIRA_FS_WATCH_MS_FIRST, ret, manual = 0, gen = 0, kind = 0;
+
+    if (!madeira_fast_lookup( handle, SYNCHRONIZE, &manual, &gen, &kind ))
+        return server_wait( op, size, flags, NULL );
+
+    for (;;)
+    {
+        LARGE_INTEGER t;
+
+        t.QuadPart = -(LONGLONG)ms * 10000;
+        if ((ret = server_wait( op, size, flags, &t )) != STATUS_TIMEOUT) return ret;
+        if ((ret = madeira_fast_watchdog_check( handle, flags, op, size )) != STATUS_NOT_IMPLEMENTED)
+            return ret;
+        if (ms < MADEIRA_FS_WATCH_MS_MAX)
+        {
+            ms *= 4;
+            if (ms > MADEIRA_FS_WATCH_MS_MAX) ms = MADEIRA_FS_WATCH_MS_MAX;
+        }
+    }
+}
+
+#endif /* WINE_IOS */
+
+
 /******************************************************************************
  *              NtCreateSemaphore (NTDLL.@)
  */
@@ -975,7 +1957,7 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
 
     *handle = 0;
     if (max <= 0 || initial < 0 || initial > max) return STATUS_INVALID_PARAMETER;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_semaphore )
     {
@@ -1039,6 +2021,30 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
 
     if (len != sizeof(SEMAPHORE_BASIC_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
 
+#ifdef WINE_IOS
+    /* fastsync: the cell IS the server's count, so this is the same fact the
+     * server would report; it consumes nothing */
+    if (madeira_fast_cells_enabled() && madeira_fast_sem_enabled())
+    {
+        struct madeira_sync_cell *cell;
+        unsigned int manual = 0, gen = 0, kind = 0;
+
+        if ((cell = madeira_fast_lookup( handle, SEMAPHORE_QUERY_STATE, &manual, &gen, &kind )) &&
+            kind == MADEIRA_CELL_KIND_SEM)
+        {
+            uint64_t sg = __atomic_load_n( &cell->sg, __ATOMIC_SEQ_CST );
+
+            if (MADEIRA_SG_GEN( sg ) == gen && MADEIRA_SG_STATE( sg ) >= 0)
+            {
+                out->CurrentCount = MADEIRA_SG_STATE( sg );
+                out->MaximumCount = __atomic_load_n( &cell->smax, __ATOMIC_RELAXED );
+                if (ret_len) *ret_len = sizeof(SEMAPHORE_BASIC_INFORMATION);
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+#endif
+
     if ((ret = inproc_query_semaphore( handle, out )) != STATUS_NOT_IMPLEMENTED)
     {
         if (!ret && ret_len) *ret_len = sizeof(SEMAPHORE_BASIC_INFORMATION);
@@ -1066,11 +2072,29 @@ NTSTATUS WINAPI NtQuerySemaphore( HANDLE handle, SEMAPHORE_INFORMATION_CLASS cla
 NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, LONG count, ULONG *previous )
 {
     unsigned int ret;
+#ifdef WINE_IOS
+    unsigned int fast_status = STATUS_SUCCESS;
+#endif
 
     TRACE( "handle %p, count %u, prev_count %p\n", handle, count, previous );
 
-    if (count <= 0)
-        return STATUS_INVALID_PARAMETER;
+    if (count <= 0) return STATUS_INVALID_PARAMETER;
+
+#ifdef WINE_IOS
+    switch (madeira_fast_sem_release( handle, count, previous, &fast_status ))
+    {
+    case MADEIRA_FAST_DONE:
+        return fast_status;
+    case MADEIRA_FAST_SERVER:
+        /* the cell and *previous are already right: release ZERO, which is
+         * upstream's "change nothing, then wake_up( obj, 0 )" */
+        previous = NULL;
+        count = 0;
+        break;
+    default:
+        break;
+    }
+#endif
 
     if ((ret = inproc_release_semaphore( handle, count, previous )) != STATUS_NOT_IMPLEMENTED)
         return ret;
@@ -1104,7 +2128,7 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
 
     *handle = 0;
     if (type != NotificationEvent && type != SynchronizationEvent) return STATUS_INVALID_PARAMETER;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_event )
     {
@@ -1152,11 +2176,86 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
 /******************************************************************************
  *              NtSetEvent (NTDLL.@)
  */
+/* ml1131: [xp-api] counters for the sync syscalls (read by server_ios.c). */
+volatile long long ios_xp_set_event, ios_xp_reset_event, ios_xp_pulse_event;
+volatile long long ios_xp_wait_single, ios_xp_wait_multi, ios_xp_wait_zero, ios_xp_wait_zero_timeout;
+volatile long long ios_xp_yield, ios_xp_yield_slept, ios_xp_delay, ios_xp_delay_hist[6];
+
+/* ml1133: ECO QoS. Across ph-rdr82..88 the SoC clamped the CPU clock after the
+ * same ~250 J of CPU energy spent above ~2.3 W (six runs within +-3 %). The
+ * loading screen spent 89-96 % of that at 4.5-5.6 W before gameplay began, so
+ * gameplay kept its full clock for only 5-39 s. While eco is on, every guest
+ * thread runs at a low QoS class (madeira.cfg eco-qos = utility (default),
+ * background or initiated). The scheduler then prefers the efficiency cores
+ * and lower clocks: the same work takes longer but costs much less energy.
+ * Eco is toggled from the app (the ECO pill), or starts on with madeira.cfg
+ * eco = 1. QoS can only be set by a thread on itself, so each thread applies
+ * a change the next time it waits, sleeps or yields, which every guest thread
+ * does many times a second. */
+volatile int ios_eco_gen = 1;          /* bumped on every toggle; 1 so a thread's first poll applies */
+static volatile int ios_eco_on = -1;   /* -1 = madeira.cfg not read yet */
+static qos_class_t ios_eco_class = QOS_CLASS_UTILITY;
+static __thread int ios_eco_seen;      /* generation this thread last applied */
+
+static void ios_eco_init(void)
+{
+    char v[32];
+    if (ios_eco_on >= 0) return;
+    if (madeira_cfg_get( "eco-qos", v, sizeof(v) ))
+    {
+        if (!strcmp( v, "background" )) ios_eco_class = QOS_CLASS_BACKGROUND;
+        else if (!strcmp( v, "initiated" )) ios_eco_class = QOS_CLASS_USER_INITIATED;
+    }
+    __atomic_store_n( &ios_eco_on, madeira_cfg_bool( "eco", 0 ) ? 1 : 0, __ATOMIC_RELEASE );
+}
+
+/* Called by every guest thread when it starts (thread_ios.c) and from the
+ * wait/sleep/yield entry points below when the generation moved. */
+void ios_eco_apply_self(void)
+{
+    ios_eco_init();
+    ios_eco_seen = __atomic_load_n( &ios_eco_gen, __ATOMIC_ACQUIRE );
+    pthread_set_qos_class_self_np( ios_eco_on > 0 ? ios_eco_class : QOS_CLASS_USER_INTERACTIVE, 0 );
+}
+#define IOS_ECO_POLL() do { if (__builtin_expect( ios_eco_seen != ios_eco_gen, 0 )) ios_eco_apply_self(); } while (0)
+
+void madeira_set_eco( int on )   /* the app's ECO pill */
+{
+    struct timespec ts; struct tm tm;
+    ios_eco_init();
+    __atomic_store_n( &ios_eco_on, on ? 1 : 0, __ATOMIC_RELEASE );
+    __atomic_add_fetch( &ios_eco_gen, 1, __ATOMIC_RELEASE );
+    clock_gettime( CLOCK_REALTIME, &ts ); localtime_r( &ts.tv_sec, &tm );
+    fprintf( stderr, "[eco] ml1133 %02d:%02d:%02d.%03ld eco %s (guest threads -> %s)\n",
+             tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000, on ? "ON" : "OFF",
+             !on ? "user-interactive" : ios_eco_class == QOS_CLASS_BACKGROUND ? "background"
+             : ios_eco_class == QOS_CLASS_USER_INITIATED ? "user-initiated" : "utility" );
+}
+int madeira_get_eco(void) { ios_eco_init(); return ios_eco_on > 0; }
+
 NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
 {
     unsigned int ret;
+    int op = SET_EVENT;
 
     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
+    __sync_fetch_and_add( &ios_xp_set_event, 1 );   /* ml1131 */
+
+#ifdef WINE_IOS
+    switch (madeira_fast_event_op( handle, 1, prev_state ))
+    {
+    case MADEIRA_FAST_DONE:
+        return STATUS_SUCCESS;
+    case MADEIRA_FAST_SERVER:
+        /* the cell and prev_state are already right: only wake the server's
+         * queue, never signal a second time */
+        prev_state = NULL;
+        op = MADEIRA_EVENT_OP_WAKE;
+        break;
+    default:
+        break;
+    }
+#endif
 
     if ((ret = inproc_set_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
         return ret;
@@ -1164,7 +2263,7 @@ NTSTATUS WINAPI NtSetEvent( HANDLE handle, LONG *prev_state )
     SERVER_START_REQ( event_op )
     {
         req->handle = wine_server_obj_handle( handle );
-        req->op     = SET_EVENT;
+        req->op     = op;
         ret = wine_server_call( req );
         if (!ret && prev_state) *prev_state = reply->state;
     }
@@ -1190,6 +2289,12 @@ NTSTATUS WINAPI NtResetEvent( HANDLE handle, LONG *prev_state )
     unsigned int ret;
 
     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
+    __sync_fetch_and_add( &ios_xp_reset_event, 1 );   /* ml1131 */
+
+#ifdef WINE_IOS
+    /* a reset releases nobody: the cell update is the whole operation */
+    if (madeira_fast_event_op( handle, 0, prev_state ) != MADEIRA_FAST_MISS) return STATUS_SUCCESS;
+#endif
 
     if ((ret = inproc_reset_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
         return ret;
@@ -1224,6 +2329,7 @@ NTSTATUS WINAPI NtPulseEvent( HANDLE handle, LONG *prev_state )
     unsigned int ret;
 
     TRACE( "handle %p, prev_state %p\n", handle, prev_state );
+    __sync_fetch_and_add( &ios_xp_pulse_event, 1 );   /* ml1131 */
 
     if ((ret = inproc_pulse_event( handle, prev_state )) != STATUS_NOT_IMPLEMENTED)
         return ret;
@@ -1294,7 +2400,7 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
            attr ? debugstr_us(attr->ObjectName) : "(null)", owned );
 
     *handle = 0;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_mutex )
     {
@@ -1412,7 +2518,7 @@ NTSTATUS WINAPI NtCreateJobObject( HANDLE *handle, ACCESS_MASK access, const OBJ
     struct object_attributes *objattr;
 
     *handle = 0;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_job )
     {
@@ -1675,7 +2781,7 @@ NTSTATUS WINAPI NtCreateDebugObject( HANDLE *handle, ACCESS_MASK access,
 
     *handle = 0;
     if (flags & ~DEBUG_KILL_ON_CLOSE) return STATUS_INVALID_PARAMETER;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_debug_obj )
     {
@@ -1808,7 +2914,7 @@ static NTSTATUS get_image_machine( HANDLE handle, USHORT *machine )
                          &iosb, &dos_hdr, sizeof(dos_hdr), &offset, NULL );
     if (!status)
     {
-        offset.QuadPart = (ULONG)dos_hdr.e_lfanew;
+        offset.QuadPart = dos_hdr.e_lfanew;
         status = NtReadFile( handle, NULL, NULL, NULL, &iosb,
                              &nt_hdr, FIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader), &offset, NULL );
         if (!status)
@@ -1842,7 +2948,8 @@ NTSTATUS WINAPI NtWaitForDebugEvent( HANDLE handle, BOOLEAN alertable, LARGE_INT
             {
                 ret = event_data_to_state_change( &data, state );
                 state->NewState = data.code;
-                state->AppClientId = make_client_id( reply->pid, reply->tid );
+                state->AppClientId.UniqueProcess = ULongToHandle( reply->pid );
+                state->AppClientId.UniqueThread  = ULongToHandle( reply->tid );
             }
         }
         SERVER_END_REQ;
@@ -1884,7 +2991,7 @@ NTSTATUS WINAPI NtCreateDirectoryObject( HANDLE *handle, ACCESS_MASK access, OBJ
     struct object_attributes *objattr;
 
     *handle = 0;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_directory )
     {
@@ -2035,7 +3142,7 @@ NTSTATUS WINAPI NtCreateSymbolicLinkObject( HANDLE *handle, ACCESS_MASK access,
     *handle = 0;
     if (!target->MaximumLength) return STATUS_INVALID_PARAMETER;
     if (!target->Buffer) return STATUS_ACCESS_VIOLATION;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_symlink )
     {
@@ -2159,7 +3266,7 @@ NTSTATUS WINAPI NtCreateTimer( HANDLE *handle, ACCESS_MASK access, const OBJECT_
 
     *handle = 0;
     if (type != NotificationTimer && type != SynchronizationTimer) return STATUS_INVALID_PARAMETER;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_timer )
     {
@@ -2310,6 +3417,11 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
     union select_op select_op;
     UINT i, flags = SELECT_INTERRUPTIBLE;
     unsigned int ret;
+#ifdef WINE_IOS
+    LARGE_INTEGER madeira_store;   /* fastsync: the remaining relative timeout */
+#endif
+
+    IOS_ECO_POLL();   /* ml1133 */
 
     if (!count || count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER_1;
     if (type != WaitAll && type != WaitAny) FIXME( "Unsupported wait type %u\n", type );
@@ -2327,15 +3439,48 @@ NTSTATUS WINAPI NtWaitForMultipleObjects( DWORD count, const HANDLE *handles, WA
         if (is_pseudo_handle( handles[i] )) return STATUS_INVALID_HANDLE;
     }
 
+    __sync_fetch_and_add( &ios_xp_wait_multi, 1 );   /* ml1131 */
     if ((ret = inproc_wait( count, handles, type, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+        if (timeout && !timeout->QuadPart)   /* ml1131: a poll */
+        {
+            __sync_fetch_and_add( &ios_xp_wait_zero, 1 );
+            if (ret == STATUS_TIMEOUT) __sync_fetch_and_add( &ios_xp_wait_zero_timeout, 1 );
+        }
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
+#ifdef WINE_IOS
+    /* fastsync: a one-handle WaitAny is the only multi-object shape it takes */
+    if (count == 1 && type != WaitAll && !alertable)
+    {
+        const LARGE_INTEGER *left;
+
+        if ((ret = madeira_fast_wait( handles[0], timeout, &left, &madeira_store )) != STATUS_NOT_IMPLEMENTED)
+        {
+            TRACE( "-> %#x\n", ret );
+            return ret;
+        }
+        timeout = left;
+    }
+#endif
+
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = type == WaitAll ? SELECT_WAIT_ALL : SELECT_WAIT;
     for (i = 0; i < count; i++) select_op.wait.handles[i] = wine_server_obj_handle( handles[i] );
+#ifdef WINE_IOS
+    /* fastsync: an INFINITE single-object wait gets the watchdog's heartbeat,
+     * alertable ones included (every slice is a server_wait with these flags) */
+    if (count == 1 && type != WaitAll && !timeout &&
+        (alertable ? madeira_fastsync_enabled() : madeira_fast_armed()))
+    {
+        ret = madeira_fast_watched_wait( &select_op, offsetof( union select_op, wait.handles[1] ),
+                                         flags, handles[0] );
+        TRACE( "-> %#x\n", ret );
+        return ret;
+    }
+#endif
     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[count] ), flags, timeout );
     TRACE( "-> %#x\n", ret );
     return ret;
@@ -2350,18 +3495,53 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
     unsigned int ret;
+#ifdef WINE_IOS
+    LARGE_INTEGER madeira_store;   /* fastsync: the remaining relative timeout */
+#endif
+
+    IOS_ECO_POLL();   /* ml1133 */
 
     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
 
+    __sync_fetch_and_add( &ios_xp_wait_single, 1 );   /* ml1131 */
     if ((ret = inproc_wait( 1, &handle, WaitAny, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
     {
+        if (timeout && !timeout->QuadPart)   /* ml1131: a poll */
+        {
+            __sync_fetch_and_add( &ios_xp_wait_zero, 1 );
+            if (ret == STATUS_TIMEOUT) __sync_fetch_and_add( &ios_xp_wait_zero_timeout, 1 );
+        }
         TRACE( "-> %#x\n", ret );
         return ret;
     }
 
+#ifdef WINE_IOS
+    if (!alertable)
+    {
+        const LARGE_INTEGER *left;
+
+        if ((ret = madeira_fast_wait( handle, timeout, &left, &madeira_store )) != STATUS_NOT_IMPLEMENTED)
+        {
+            TRACE( "-> %#x\n", ret );
+            return ret;
+        }
+        timeout = left;
+    }
+#endif
+
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.wait.op = SELECT_WAIT;
     select_op.wait.handles[0] = wine_server_obj_handle( handle );
+#ifdef WINE_IOS
+    if (!timeout &&
+        (alertable ? madeira_fastsync_enabled() : madeira_fast_armed()))
+    {
+        ret = madeira_fast_watched_wait( &select_op, offsetof( union select_op, wait.handles[1] ),
+                                         flags, handle );
+        TRACE( "-> %#x\n", ret );
+        return ret;
+    }
+#endif
     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
     TRACE( "-> %#x\n", ret );
     return ret;
@@ -2393,21 +3573,132 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
+#ifdef WINE_IOS
+#include <mach/mach.h>
+#include <mach/thread_switch.h>
+/* madeira-bcd yield-mode (tools/patch-wine-yield-mode.py): the yield primitive,
+ * madeira.cfg yield-mode = pri (unset: sched_yield, i.e. swtch_pri, as before),
+ * switch (thread_switch, no priority drop) or depress (the drop bounded at
+ * yield-depress-ms, default 1). Read once. */
+static int madeira_yield_mode = -1;
+static mach_msg_timeout_t madeira_yield_depress_ms = 1;
+
+static void madeira_yield(void)
+{
+    if (madeira_yield_mode < 0)
+    {
+        char v[16];
+        int mode = 0;
+        long long ms = madeira_cfg_int( "yield-depress-ms", 1 );
+
+        if (madeira_cfg_get( "yield-mode", v, sizeof(v) ))
+        {
+            if (!strcmp( v, "switch" )) mode = 1;
+            else if (!strcmp( v, "depress" )) mode = 2;
+        }
+        if (ms < 1) ms = 1;
+        if (ms > 10) ms = 10;
+        madeira_yield_depress_ms = (mach_msg_timeout_t)ms;
+        if (mode == 1)
+            fprintf( stderr, "[sync-census] madeira-bcd yield-mode = switch (thread_switch, no priority drop)\n" );
+        else if (mode == 2)
+            fprintf( stderr, "[sync-census] madeira-bcd yield-mode = depress (thread_switch, priority drop for %lld ms)\n", ms );
+        __atomic_store_n( &madeira_yield_mode, mode, __ATOMIC_RELEASE );
+    }
+    switch (__atomic_load_n( &madeira_yield_mode, __ATOMIC_ACQUIRE ))
+    {
+    case 1: thread_switch( MACH_PORT_NULL, SWITCH_OPTION_NONE, 0 ); break;
+    case 2: thread_switch( MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, madeira_yield_depress_ms ); break;
+    default: sched_yield(); break;
+    }
+}
+#endif
+
+#ifdef WINE_IOS
+/* overlapped-system-apc:begin -- dispatch system completions without an alertable wait or consuming an event. */
+static void ios_yield_system_apcs(void)
+{
+    static int enabled = -1;
+    static __thread int active;
+    int saved_errno = errno;
+    struct user_apc apc;
+    extern int ios_alert_exit_safe(void);
+
+    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) == -1)
+    {
+        const char *value = getenv( "MADEIRA_OVERLAPPED_SYSTEM_APC" );
+        __atomic_store_n( &enabled, value && value[0] == '1' && !value[1], __ATOMIC_RELEASE );
+    }
+    if (__atomic_load_n( &enabled, __ATOMIC_ACQUIRE ) && !active && ios_alert_exit_safe())
+    {
+        active = 1;
+        /* server_wait() yields on timeout; use the lower-level loop to avoid recursion. */
+        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, &apc );
+        active = 0;
+    }
+    errno = saved_errno;
+}
+/* overlapped-system-apc:end */
+#endif
+
 /******************************************************************
  *		NtYieldExecution (NTDLL.@)
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
-#if defined(__APPLE__)
-    return swtch() ? STATUS_SUCCESS : STATUS_NO_YIELD_PERFORMED;
-#elif defined(HAVE_SCHED_YIELD)
+#ifdef WINE_IOS
+    ios_yield_system_apcs();
+#endif
+    IOS_ECO_POLL();   /* ml1133 */
+#ifdef WINE_IOS
+    /* iOS-Madeira ml1063: ADAPTIVE YIELD. A game thread that spins
+     * WaitForSingleObject(h, 0) / SwitchToThread() waiting for work keeps a whole
+     * core at 100 % (sampled: one such thread pegged for the entire benchmark,
+     * ~290M empty polls in one run), because sched_yield with nothing else
+     * runnable returns at once. On a 16-thread desktop that is harmless; on a
+     * phone with two performance cores it takes one of them from the critical
+     * thread and heats the package into throttling. After a burst of back-to-back
+     * yields the thread is put to sleep for 100 us instead: the same forward
+     * progress with a bounded latency cost. Streaks reset after a 2 ms gap. */
+    {
+        static __thread unsigned long long ios_last_yield_ns;
+        static __thread unsigned ios_yield_streak;
+        struct timespec ts;
+        unsigned long long now;
+        clock_gettime( CLOCK_MONOTONIC, &ts );
+        now = (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+        static long long ios_ysleep = -1, ios_ystreak = 256;   /* ml1124: madeira.cfg yield-sleep-us (default 100, 0 = never sleep), yield-streak (256) */
+        if (ios_ysleep < 0)
+        {
+            ios_ystreak = madeira_cfg_int( "yield-streak", 256 );
+            ios_ysleep = madeira_cfg_int( "yield-sleep-us", 100 );
+            if (ios_ysleep < 0) ios_ysleep = 0;
+            fprintf( stderr, "[sync-census] ml1124 adaptive yield: sleep %lld us after %lld back-to-back yields%s\n",
+                     ios_ysleep, ios_ystreak, ios_ysleep ? "" : " (DISABLED)" );
+        }
+        if (now - ios_last_yield_ns < 2000000ull) ios_yield_streak++; else ios_yield_streak = 0;
+        ios_last_yield_ns = now;
+        __sync_fetch_and_add( &ios_xp_yield, 1 );   /* ml1131 */
+        if (ios_ysleep && ios_yield_streak > ios_ystreak)
+        {
+            __sync_fetch_and_add( &ios_xp_yield_slept, 1 );
+            usleep( (useconds_t)ios_ysleep );
+            return STATUS_SUCCESS;
+        }
+    }
+#endif
+#ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
     struct rusage u1, u2;
     int ret;
 
     ret = getrusage( RUSAGE_THREAD, &u1 );
 #endif
+#ifdef WINE_IOS
+    madeira_yield();   /* madeira-bcd yield-mode: sched_yield unless madeira.cfg says otherwise */
+#else
     sched_yield();
+#endif
 #ifdef RUSAGE_THREAD
     if (!ret) ret = getrusage( RUSAGE_THREAD, &u2 );
     if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw) return STATUS_NO_YIELD_PERFORMED;
@@ -2422,9 +3713,31 @@ NTSTATUS WINAPI NtYieldExecution(void)
 /******************************************************************
  *		NtDelayExecution (NTDLL.@)
  */
+#ifdef WINE_IOS
+/* madeira-bcd sleep-kernel-apc (tools/patch-wine-sleep-kernel-apc.py): with env.MADEIRA_SLEEP_KERNEL_APC = 1 a
+ * non-alertable sleep waits in the server with SELECT_INTERRUPTIBLE, so a system APC (an I/O completion) queued for
+ * the sleeping thread runs during the sleep, as on Windows; on iOS nothing can interrupt the host select(). Read at
+ * each sleep, so the value is the session's own. */
+static int madeira_sleep_kernel_apc(void)
+{
+    const char *e = getenv( "MADEIRA_SLEEP_KERNEL_APC" );
+
+    return e && e[0] == '1' && !e[1];
+}
+#endif
+
 NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     unsigned int status = STATUS_SUCCESS;
+
+    IOS_ECO_POLL();   /* ml1133 */
+
+    {   /* ml1131: requested delay: 0, < 1 ms, < 5 ms, < 20 ms, >= 20 ms, infinite */
+        long long d = (!timeout || timeout->QuadPart == TIMEOUT_INFINITE) ? -1
+                      : timeout->QuadPart < 0 ? -timeout->QuadPart : 0;   /* relative in 100 ns; absolute counted as 0 */
+        __sync_fetch_and_add( &ios_xp_delay, 1 );
+        __sync_fetch_and_add( &ios_xp_delay_hist[d < 0 ? 5 : d == 0 ? 0 : d < 10000 ? 1 : d < 50000 ? 2 : d < 200000 ? 3 : 4], 1 );
+    }
 
     /* if alertable, we need to query the server */
     if (alertable)
@@ -2438,36 +3751,44 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 
     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
     {
+#ifdef WINE_IOS
+        if (madeira_sleep_kernel_apc())   /* madeira-bcd sleep-kernel-apc */
+            for (;;) server_wait( NULL, 0, SELECT_INTERRUPTIBLE, NULL );
+#endif
         for (;;) select( 0, NULL, NULL, NULL, NULL );
-    }
-    else if (!timeout->QuadPart)
-    {
-        return NtYieldExecution();
-    }
-    else if (timeout->QuadPart < 0)
-    {
-        struct timespec ts, rem;
-        timeout_t diff = -timeout->QuadPart;
-
-        ts.tv_sec  = diff / TICKSPERSEC;
-        ts.tv_nsec = (diff % TICKSPERSEC) * 100;
-        while (nanosleep( &ts, &rem ) == -1 && errno == EINTR)
-            ts = rem;
     }
     else
     {
         LARGE_INTEGER now;
-        timeout_t when = timeout->QuadPart, diff;
+        timeout_t when, diff;
+
+        if ((when = timeout->QuadPart) < 0)
+        {
+            NtQuerySystemTime( &now );
+            when = now.QuadPart - when;
+        }
+
+        /* Note that we yield after establishing the desired timeout, but
+           we only care about the result of the yield for zero timeouts */
+        status = NtYieldExecution();
+        if (!when) return status;
+#ifdef WINE_IOS
+        if (madeira_sleep_kernel_apc())   /* madeira-bcd sleep-kernel-apc: system APCs run during the sleep */
+        {
+            server_wait( NULL, 0, SELECT_INTERRUPTIBLE, timeout );
+            return STATUS_SUCCESS;
+        }
+#endif
 
         for (;;)
         {
-            struct timespec ts;
+            struct timeval tv;
             NtQuerySystemTime( &now );
-            diff = when - now.QuadPart;
+            diff = (when - now.QuadPart + 9) / 10;
             if (diff <= 0) break;
-            ts.tv_sec  = diff / TICKSPERSEC;
-            ts.tv_nsec = (diff % TICKSPERSEC) * 100;
-            if (nanosleep( &ts, NULL ) != -1 || errno != EINTR) break;
+            tv.tv_sec  = diff / 1000000;
+            tv.tv_usec = diff % 1000000;
+            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
         }
     }
     return STATUS_SUCCESS;
@@ -2477,8 +3798,10 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
 /******************************************************************************
  *              NtQueryPerformanceCounter (NTDLL.@)
  */
+volatile long long ios_qpc_syscalls;   /* ml1117 */
 NTSTATUS WINAPI NtQueryPerformanceCounter( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
 {
+    __sync_fetch_and_add( &ios_qpc_syscalls, 1 );
     counter->QuadPart = monotonic_counter();
     if (frequency) frequency->QuadPart = TICKSPERSEC;
     return STATUS_SUCCESS;
@@ -2636,7 +3959,7 @@ NTSTATUS WINAPI NtCreateKeyedEvent( HANDLE *handle, ACCESS_MASK access,
            attr ? debugstr_us(attr->ObjectName) : "(null)", flags );
 
     *handle = 0;
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_keyed_event )
     {
@@ -2689,7 +4012,7 @@ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = ios_keyed_event();
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_WAIT;
@@ -2710,7 +4033,7 @@ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
 
     TRACE( "handle %p, key %p, alertable %u, timeout %s\n", handle, key, alertable, debugstr_timeout(timeout) );
 
-    if (!handle) handle = keyed_event;
+    if (!handle) handle = ios_keyed_event();
     if ((ULONG_PTR)key & 1) return STATUS_INVALID_PARAMETER_1;
     if (alertable) flags |= SELECT_ALERTABLE;
     select_op.keyed_event.op     = SELECT_KEYED_EVENT_RELEASE;
@@ -2733,7 +4056,7 @@ NTSTATUS WINAPI NtCreateIoCompletion( HANDLE *handle, ACCESS_MASK access, OBJECT
     TRACE( "(%p, %x, %p, %d)\n", handle, access, attr, threads );
 
     *handle = 0;
-    if ((status = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return status;
+    if ((status = alloc_object_attributes( attr, &objattr, &len ))) return status;
 
     SERVER_START_REQ( create_completion )
     {
@@ -3013,7 +4336,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
         return STATUS_INVALID_PAGE_PROTECTION;
     }
 
-    if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+    if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
 
     SERVER_START_REQ( create_mapping )
     {
@@ -3525,12 +4848,483 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
 }
 
 
+/* iOS-Madeira ml400 (task #60): last-64 (from-tid, target-tid) alert pairs.
+ * ml400 caught a thread storming instant-ALERTED on INFINITE waits (webhelper
+ * 00c8) while other threads slept through their wakes — the recycled-tid
+ * theory says a stale threadpool/waiter list in another pseudo-process keeps
+ * alerting a dead thread's tid that now belongs to an innocent bystander.
+ * The ring is written lock-free on every alert; the storming WAITER dumps it,
+ * which names the pounder. */
+#define IOS_ALERT_RING 64
+static unsigned int ios_alert_ring[IOS_ALERT_RING];
+static LONG ios_alert_ring_pos;
+static HANDLE ios_pump_alert_tid;   /* ml407: beacon thread's tid, set on its wait */
+
+/* ml439 (#74): periodic alert-flow dump, called from the monitor thread.
+ * The ml438 stall shows dozens of threads parked in NtWaitForAlertByThreadId
+ * with their alert futexes ALL reading 0 — the wakes were never delivered.
+ * Discriminator: if the send-side ring goes STATIC during the stall (pos not
+ * advancing) while waiters accumulate, RtlWakeAddress* is not finding the
+ * waiters at all — the PE-side addr_waiters table is split across ntdll
+ * copies (per-copy .data, the pseudo-process globals family) and the wake
+ * dies before reaching the unix layer. If the ring KEEPS advancing, delivery
+ * or tid-resolution is at fault instead. */
+void ios_alert_ring_dump(void)
+{
+    static LONG last_pos = -1;
+    LONG pos = ios_alert_ring_pos;
+    dprintf( 2, "[alert-ring] pos=%d (%+d since last) last8:"
+             " %04x->%04x %04x->%04x %04x->%04x %04x->%04x"
+             " %04x->%04x %04x->%04x %04x->%04x %04x->%04x rev=ml439\n",
+             (int)pos, (int)(last_pos < 0 ? 0 : pos - last_pos),
+             ios_alert_ring[(pos-0)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-0)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-1)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-1)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-2)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-2)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-3)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-3)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-4)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-4)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-5)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-5)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-6)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-6)&(IOS_ALERT_RING-1)] & 0xffff,
+             ios_alert_ring[(pos-7)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-7)&(IOS_ALERT_RING-1)] & 0xffff );
+    last_pos = pos;
+}
+
+/* ml441 (#74): THE FIX for the lost-wake stall.  PE ntdll's RtlWaitOnAddress/
+ * RtlWakeAddress* (which back SRW locks and condition variables too) keep
+ * their waiter lists in `futex_queues[256]` — a static array in each ntdll
+ * COPY's .data.  Our pseudo-processes carry multiple ntdll copies (native +
+ * EC per pseudo-proc), so a waker walking copy B's array never finds a waiter
+ * registered in copy A: the wake dies PE-side, the futex stays 0, the waiter
+ * parks forever (ml440: every >60s parker was an addr=NULL RtlWaitOnAddress
+ * park).  Fix: ONE table in the unix dylib's .data — single copy per real
+ * process by construction — published to every PE copy via a private
+ * NtQuerySystemInformation class (0xf00d, system.c).  Layout mirrors PE
+ * struct futex_queue { struct list queue; LONG lock; } == 24 bytes; sharing
+ * across pseudo-procs is semantically correct because they share one address
+ * space (same VA == same memory). */
+struct ios_shared_futex_queue
+{
+    void *next, *prev;
+    LONG lock;
+};
+static struct ios_shared_futex_queue ios_shared_futex_queues[256];
+static const char ios_futex_shared_marker[] __attribute__((used)) = "ios-futex-shared rev=ml441";
+void *ios_get_shared_futex_queues(void)
+{
+    return ios_shared_futex_queues;
+}
+
+/* ml445 (#74): DEAD-HOLDER REAPER.  Steam's watchdog TerminateThread()s
+ * threads at arbitrary points ([thr-term] CROSS-TERM, ml444) — a victim
+ * holding FEX's WritePriorityMutex shared (TEB Instrumentation[7]=depth,
+ * [8]=&Futex, stamped by the fork's NoteReadAcquired) leaks the hold and the
+ * whole JIT machinery cascades to a standstill behind it (#74's stall family).
+ * The monitor census spots dead ports whose TEB stamp is still set; when NO
+ * live thread shares that TEB (recycling guard — stamps belong to the live
+ * generation when one exists), repair the lock word directly and deliver the
+ * writer/reader wakes through the ml441 SHARED futex table (single table =
+ * unix side can wake PE waiters).  WPM layout (WritePriorityMutex.h):
+ * bit31 write-owned, bit30 read-waiter, 29:16 write-waiters, 15:0 read-owners;
+ * writers wait on &Futex, readers on &Futex+2. */
+static void ios_shared_futex_wake( const void *addr, int all )
+{
+    struct ios_q { void *next, *prev; LONG lock; } *q;
+    struct ios_e { void *next, *prev; const void *addr; unsigned int tid; } *e;
+    void *head, *cur;
+    unsigned int tids[64];
+    int n = 0, i;
+    q = (struct ios_q *)&ios_shared_futex_queues[(((ULONG_PTR)addr) >> 4) % 256];
+    while (InterlockedCompareExchange( &q->lock, -1, 0 )) YieldProcessor();
+    head = (void *)q;
+    if (q->next)
+    {
+        for (cur = q->next; cur != head && n < 64; )
+        {
+            e = (struct ios_e *)cur;
+            cur = e->next;
+            if (e->addr == addr)
+            {
+                tids[n++] = e->tid;
+                if (!all) break;
+            }
+        }
+    }
+    InterlockedExchange( &q->lock, 0 );
+    for (i = 0; i < n; i++)
+        NtAlertThreadByThreadId( (HANDLE)(ULONG_PTR)tids[i] );
+}
+
+void ios_wpm_reap_shared( unsigned long long mutex_addr, unsigned int depth, unsigned long long dead_teb )
+{
+    volatile LONG *futex = (volatile LONG *)(ULONG_PTR)mutex_addr;
+    LONG old, desired;
+    unsigned int owners;
+    if (!mutex_addr || (mutex_addr & 3) || mutex_addr >= 0x8000000000ULL) return;
+    {
+        char *page = (char *)((ULONG_PTR)mutex_addr & ~0x3fffULL);
+        if (msync( page, 0x4000, MS_ASYNC )) return;
+    }
+    do
+    {
+        old = *futex;
+        owners = (unsigned int)old & 0xffff;
+        if (!owners) { depth = 0; break; }
+        if (depth > owners) depth = owners;
+        desired = old - (LONG)depth;
+    } while (InterlockedCompareExchange( (LONG *)futex, desired, old ) != old);
+    if (!depth) return;
+    dprintf( 2, "[lock-reap] WPM %#llx dead_teb=%#llx released %u shared (word %08x -> %08x) rev=ml445\n",
+             mutex_addr, dead_teb, depth, (unsigned int)old, (unsigned int)desired );
+    /* mirrors unlock_shared: last reader out with writers queued wakes ONE
+     * writer (they wait on the full word at +0); if no writers but the
+     * read-waiter bit is set, wake the readers at +2 */
+    if ((desired & 0xffff) == 0)
+    {
+        if (desired & 0x3fff0000) ios_shared_futex_wake( (const void *)(ULONG_PTR)mutex_addr, 0 );
+        else if (desired & 0x40000000) ios_shared_futex_wake( (const void *)(ULONG_PTR)(mutex_addr + 2), 1 );
+    }
+}
+
+/* ml446 (#74): reap a DEAD EXCLUSIVE owner of a wine-SRW-backed std::mutex
+ * (FEX's CodeBufferWriteMutex, stamped in TEB Instrumentation[6] while held —
+ * JIT.cpp).  Mirrors RtlReleaseSRWLockExclusive: owners=0, clear held bit;
+ * wake one exclusive waiter at lock+2 if any remain, else wake-all at lock.
+ * srw_lock layout: {short exclusive_waiters (bit0=held); ushort owners}. */
+/* madeira-bcd orphan-safe-read (tools/patch-wine-orphan-safe-read.py, round 630): the fault-safe reader, defined below */
+static int ios_alert_waiter_read( void *out, const void *addr, size_t size );
+
+void ios_srw_reap_exclusive( unsigned long long lock_addr, unsigned long long dead_teb )
+{
+    volatile LONG *word = (volatile LONG *)(ULONG_PTR)lock_addr;
+    LONG old, desired;
+    unsigned int excl;
+    if (!lock_addr || (lock_addr & 3) || lock_addr >= 0x8000000000ULL) return;
+    {
+        char *page = (char *)((ULONG_PTR)lock_addr & ~0x3fffULL);
+        if (msync( page, 0x4000, MS_ASYNC )) return;
+    }
+    do
+    {
+        /* madeira-bcd orphan-safe-read: a released window's page passes msync() but faults on a plain read (9PB1B5) */
+        if (!ios_alert_waiter_read( &old, (const void *)word, sizeof(old) )) return;
+        excl = (unsigned int)old & 0xffff;
+        if (!(excl & 1)) return;   /* not exclusively held — nothing to reap */
+        desired = (LONG)(excl & ~1u);   /* owners := 0, held bit cleared, waiters kept */
+    } while (InterlockedCompareExchange( (LONG *)word, desired, old ) != old);
+    dprintf( 2, "[lock-reap] SRW %#llx dead_teb=%#llx released exclusive (word %08x -> %08x) rev=ml446\n",
+             lock_addr, dead_teb, (unsigned int)old, (unsigned int)desired );
+    if (desired & 0xffff)
+        ios_shared_futex_wake( (const void *)(ULONG_PTR)(lock_addr + 2), 0 );
+    else
+        ios_shared_futex_wake( (const void *)(ULONG_PTR)lock_addr, 1 );
+}
+
+/* ml440 (#74): waiter-address registry — name the lock everyone is parked on.
+ * ml439 proved the parked crowd receives ZERO alerts while a device-poll trio
+ * monopolizes the ring, so the wakes are never SENT for them.  Both surviving
+ * theories (dead SRW-lock holder vs per-ntdll-copy addr_waiters split) are
+ * discriminated by the WAIT ADDRESS: RtlWaitOnAddress passes the lock word's
+ * address as the cookie here.  Record it per parked thread; the monitor dumps
+ * every >60s parker with the word at its address.  Decode offline:
+ *   wine srw_lock = { short exclusive_waiters; ushort owners }
+ *   FEX WritePriorityMutex = bit31 write-owned, bit30 read-waiter,
+ *                            29:16 write-waiters, 15:0 read-owners
+ * Many threads on ONE address = one poisoned lock; owners!=0 with no live
+ * owner thread = dead holder confirmed. */
+#define IOS_ALERT_WAITER_MAX 512
+static struct
+{
+    void *tid;          /* slot owner; sticky across waits (lock-free claim) */
+    const void *addr;   /* wait-on-address cookie; NULL = not currently parked */
+    ULONGLONG since;    /* NtQuerySystemTime at park entry */
+    int inf;            /* 1 = INFINITE wait */
+    const void *slice;  /* madeira-bcd woa-recheck: the address whose slice just timed out (the park goes on) */
+} ios_alert_waiters[IOS_ALERT_WAITER_MAX];
+
+static int ios_alert_waiter_slot( void *tid )
+{
+    int i, free_i;
+    for (;;)
+    {
+        free_i = -1;
+        for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+        {
+            if (ios_alert_waiters[i].tid == tid) return i;
+            if (free_i < 0 && !ios_alert_waiters[i].tid) free_i = i;
+        }
+        if (free_i < 0) return -1;
+        if (!InterlockedCompareExchangePointer( &ios_alert_waiters[free_i].tid, tid, NULL ))
+            return free_i;
+        /* lost the race for free_i to another thread; rescan */
+    }
+}
+
+/* ml443: x-ref for [census-hold] — return a thread's CURRENT alert-wait
+ * registration even when younger than the 60s dump bar (ml442 showed the
+ * stuck CodeInvalidationMutex holder cycling wake→recheck→re-park, so its
+ * age never accumulates; the address is the discriminator we need). */
+int ios_alert_waiter_lookup( unsigned int tid, const void **addr, int *age_s, int *inf )
+{
+    LARGE_INTEGER now;
+    int i;
+    for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+    {
+        if (((unsigned int)(ULONG_PTR)ios_alert_waiters[i].tid & 0xffff) == (tid & 0xffff) &&
+            ios_alert_waiters[i].addr)
+        {
+            NtQuerySystemTime( &now );
+            *addr = ios_alert_waiters[i].addr;
+            *age_s = (int)((now.QuadPart - (LONGLONG)ios_alert_waiters[i].since) / 10000000);
+            *inf = ios_alert_waiters[i].inf;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* madeira-bcd: fault-safe waiter diagnostics. The native monitor may see
+ * stale or PROT_NONE guest addresses. A successful msync is not a readable
+ * mapping guarantee. Mach performs the copy without a fault on this thread;
+ * the temporary buffer also keeps failed/short reads out of the output. */
+static int ios_alert_waiter_read( void *out, const void *addr, size_t size )
+{
+    unsigned char data[64];
+    mach_vm_size_t got = 0;
+
+    if (!size || size > sizeof(data)) return 0;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(ULONG_PTR)addr,
+                               size, (mach_vm_address_t)(ULONG_PTR)data, &got ) != KERN_SUCCESS ||
+        got != size) return 0;
+    memcpy( out, data, size );
+    return 1;
+}
+
+void ios_alert_waiter_dump(void)
+{
+    LARGE_INTEGER now;
+    int i, parked = 0, over = 0, shown = 0;
+    NtQuerySystemTime( &now );
+    for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+    {
+        if (!ios_alert_waiters[i].addr) continue;
+        parked++;
+        if ((now.QuadPart - (LONGLONG)ios_alert_waiters[i].since) / 10000000 >= 60) over++;
+    }
+    dprintf( 2, "[waiters] parked=%d over60s=%d rev=ml444\n", parked, over );
+
+    /* ml444: an address with >=3 concurrent waiters is a contended lock whose
+     * owning OBJECT we can't name offline (ml443: S=0x7c530f0098, 13 SRW-style
+     * exclusive waiters, neighbor allocation of a GuestToHostMap).  Dump the
+     * 0x140 bytes around it once per cycle — vtables/pointers inside identify
+     * the object type offline. */
+    {
+        static int hot_dumps;
+        const void *done[2] = { NULL, NULL };
+        int d = 0;
+        for (i = 0; i < IOS_ALERT_WAITER_MAX && d < 2 && hot_dumps < 12; i++)
+        {
+            const void *a = ios_alert_waiters[i].addr;
+            int j, nsame = 0;
+            if (!a || (ULONG_PTR)a <= 0x10000 || a == done[0] || a == done[1]) continue;
+            for (j = 0; j < IOS_ALERT_WAITER_MAX; j++)
+                if (ios_alert_waiters[j].addr == a) nsame++;
+            if (nsame < 3) continue;
+            done[d++] = a;
+            hot_dumps++;
+            {
+                ULONG_PTR base = ((ULONG_PTR)a & ~0xfULL) - 0x100;
+                int line;
+                dprintf( 2, "[hot-lock] addr=%p waiters=%d dumping [%p,%p) rev=ml444\n",
+                         a, nsame, (void *)base, (void *)(base + 0x140) );
+                for (line = 0; line < 5; line++)
+                {
+                    ULONG_PTR row = base + line * 0x40;
+                    unsigned long long w[8] = { 0 };
+                    if (!ios_alert_waiter_read( w, (void *)row, sizeof(w) )) continue;
+                    dprintf( 2, "[hot-lock]  %p: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+                             (void *)row, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7] );
+                }
+            }
+        }
+    }
+    for (i = 0; i < IOS_ALERT_WAITER_MAX && shown < 32; i++)
+    {
+        const void *a = ios_alert_waiters[i].addr;
+        void *tid = ios_alert_waiters[i].tid;
+        LONGLONG age;
+        unsigned int w0 = 0xdeaddead, w1 = 0xdeaddead;
+        if (!a) continue;
+        age = (now.QuadPart - (LONGLONG)ios_alert_waiters[i].since) / 10000000;
+        if (age < 60) continue;
+        shown++;
+        /* Read the containing aligned word (SRW/read waits can pass lock+2).
+         * A dead process may already have released or protected this page. */
+        if (!((ULONG_PTR)a & 1) && (ULONG_PTR)a > 0x10000 && (ULONG_PTR)a < 0x8000000000ULL)
+        {
+            ULONG_PTR al = (ULONG_PTR)a & ~3ULL;
+            ios_alert_waiter_read( &w0, (void *)al, sizeof(w0) );
+            if (((al + 4) & ~0x3fffULL) == (al & ~0x3fffULL))
+                ios_alert_waiter_read( &w1, (void *)(al + 4), sizeof(w1) );
+        }
+        dprintf( 2, "[waiters]  tid=%04x addr=%p age=%ds %s w0=%08x w1=%08x\n",
+                 (int)(ULONG_PTR)tid, a, (int)age,
+                 ios_alert_waiters[i].inf ? "INF" : "TMO", w0, w1 );
+    }
+}
+
+/* ml447 (#74): ORPHAN-LOCK detector.  ml446 proved the dead S-owner vanishes
+ * entirely (registry row + TEB recycled) before the census can see the corpse
+ * — so detect the ORPHANED LOCK instead of the dead owner: an SRW-backed
+ * std::mutex that is (a) held-exclusive, (b) has >=3 parked exclusive waiters
+ * (2-misaligned wait addrs = lock+2), and (c) is stamped by NO LIVE thread's
+ * TEB Instrumentation[6] (every acquire stamps since ml446), for 3 consecutive
+ * monitor cycles, has a dead owner with certainty — reap it.  The live-stamp
+ * set is built by the monitor (registry + Mach liveness) and passed in. */
+void ios_orphan_check( const unsigned long long *live_stamps, int nstamps )
+{
+    static struct { unsigned long long lock; int strikes; } susp[8];
+    int i, j, k;
+    /* madeira-bcd lock-orphan (tools/patch-wine-lock-orphan.py): env
+     * MADEIRA_LOCK_ORPHAN = stamped counts strikes once per lock per cycle and
+     * releases only locks a live thread has stamped (FEX's code-buffer locks);
+     * = 0 releases nothing; unset keeps the reaper as it was. */
+    static int orphan_mode = -1;            /* 0 as before, 1 stamped, 2 off */
+    static unsigned long long ever[64];     /* locks a live thread has stamped */
+    static int never, ever_next;
+    unsigned long long done[32];            /* locks already looked at in this cycle */
+    int ndone = 0;
+
+    if (orphan_mode < 0)
+    {
+        const char *e = getenv( "MADEIRA_LOCK_ORPHAN" );
+        /* madeira-bcd lock-orphan default stamped (round 660, M030/M141, owner 2026-11-15): stamped from build 663; legacy is the
+         * reaper as it was (it released locks their live owners held: HZD 479, Eslabong 6X62HT, ANBWF5). */
+        orphan_mode = !e ? 1 : !strcmp( e, "legacy" ) ? 0 : !strcmp( e, "0" ) ? 2 : 1;
+        if (!e)
+            dprintf( 2, "[lock-orphan] madeira-bcd stamped by default: only locks a live thread has stamped are released, after 3 monitor "
+                        "cycles (MADEIRA_LOCK_ORPHAN=legacy: the reaper as before build 663)\n" );
+        else
+            dprintf( 2, "[lock-orphan] madeira-bcd MADEIRA_LOCK_ORPHAN=%s: %s\n", e,
+                     orphan_mode == 1 ? "only locks a live thread has stamped are released, after 3 monitor cycles"
+                     : orphan_mode == 2 ? "no orphan-lock releases" : "the reaper as before build 663" );
+    }
+    if (orphan_mode == 2) return;
+    if (orphan_mode == 1)
+        for (k = 0; k < nstamps; k++)
+        {
+            if (!live_stamps[k]) continue;
+            for (j = 0; j < never; j++) if (ever[j] == live_stamps[k]) break;
+            if (j < never) continue;
+            ever[ever_next] = live_stamps[k];
+            ever_next = (ever_next + 1) % 64;
+            if (never < 64) never++;
+        }
+    for (i = 0; i < IOS_ALERT_WAITER_MAX; i++)
+    {
+        const void *a = ios_alert_waiters[i].addr;
+        unsigned long long lock;
+        unsigned int word;
+        int nsame = 0, stamped = 0;
+        if (!a || ((ULONG_PTR)a & 3) != 2 || (ULONG_PTR)a < 0x10000 || (ULONG_PTR)a >= 0x8000000000ULL) continue;
+        lock = (unsigned long long)(ULONG_PTR)a - 2;
+        if (orphan_mode == 1)
+        {
+            /* madeira-bcd lock-orphan: each lock once per cycle (one strike, not
+             * one per parked waiter), and never a lock nobody has stamped */
+            for (k = 0; k < ndone; k++) if (done[k] == lock) break;
+            if (k < ndone || ndone == 32) continue;
+            done[ndone++] = lock;
+            for (k = 0; k < never; k++) if (ever[k] == lock) break;
+            if (k == never) continue;
+        }
+        for (j = 0; j < IOS_ALERT_WAITER_MAX; j++)
+            if (ios_alert_waiters[j].addr == a) nsame++;
+        if (nsame < 3) continue;
+        {
+            char *page = (char *)((ULONG_PTR)lock & ~0x3fffULL);
+            if (msync( page, 0x4000, MS_ASYNC )) continue;
+            /* madeira-bcd orphan-safe-read (round 630): msync() accepts a PROT_NONE page, the window a dead 32-bit program's
+             * waiters pointed into (the Steam client 9PB1B5); a word that cannot be read is skipped */
+            if (!ios_alert_waiter_read( &word, (const void *)(ULONG_PTR)lock, sizeof(word) )) continue;
+        }
+        if (!(word & 1))
+        {
+            /* released legitimately — clear any stale suspicion */
+            for (j = 0; j < 8; j++)
+                if (susp[j].lock == lock) { susp[j].lock = 0; susp[j].strikes = 0; }
+            continue;
+        }
+        /* ml468: the word must be a COHERENT exclusively-held wine SRW before
+         * we may reap it as one.  RtlAcquireSRWLockExclusive sets owners
+         * (high 16) to exactly 1 and bit0 of exclusive_waiters; parked
+         * exclusive waiters occupy bits 15:1 in steps of 2, so >=3 parked
+         * threads imply a non-empty queue.  The ml467 run reaped 0x40010001
+         * here — not an SRW at all but a live shared-owned FEX
+         * WritePriorityMutex (read-owners=1, write-waiter=1; its read-waiters
+         * park at lock+2 too, the lock-ID-rule trap) held by a running sweep
+         * thread; zeroing it killed the run within a second. */
+        if ((word >> 16) != 1 || ((word & 0xffff) >> 1) == 0)
+        {
+            static int incoherent_logs;
+            if (incoherent_logs < 8)
+            {
+                incoherent_logs++;
+                dprintf( 2, "[lock-orphan] SKIP %#llx word=%08x waiters=%d incoherent-as-SRW (FEX lock?) rev=ml468\n",
+                         lock, word, nsame );
+            }
+            for (j = 0; j < 8; j++)
+                if (susp[j].lock == lock) { susp[j].lock = 0; susp[j].strikes = 0; }
+            continue;
+        }
+        for (k = 0; k < nstamps; k++) if (live_stamps[k] == lock) stamped = 1;
+        for (j = 0; j < 8; j++) if (susp[j].lock == lock) break;
+        if (stamped)
+        {
+            if (j < 8) { susp[j].lock = 0; susp[j].strikes = 0; }
+            continue;
+        }
+        if (j == 8)   /* new suspect: claim a free slot */
+        {
+            for (j = 0; j < 8 && susp[j].lock; j++) ;
+            if (j == 8) continue;
+            susp[j].lock = lock;
+            susp[j].strikes = 0;
+        }
+        susp[j].strikes++;
+        dprintf( 2, "[lock-orphan] SRW %#llx word=%08x waiters=%d no-live-stamp strike=%d/3 rev=ml447\n",
+                 lock, word, nsame, susp[j].strikes );
+        if (susp[j].strikes >= 3)
+        {
+            ios_srw_reap_exclusive( lock, 0xDEADull );
+            susp[j].lock = 0;
+            susp[j].strikes = 0;
+        }
+    }
+}
+
+
 /***********************************************************************
  *             NtAlertThreadByThreadId (NTDLL.@)
  */
+/* iOS-Madeira ml1115: how many thread alerts flow per second (the futex path
+ * behind every contended critical section, condition variable and
+ * WaitOnAddress); read by the thread sampler's periodic line. */
+volatile long long ios_alert_wakes, ios_alert_waits, ios_alert_wait_timeouts;
+/* ml1122: alert -> waiter-running latency, and the alert-spin-us experiment. */
+#include <mach/mach_time.h>
+volatile long long ios_alert_lat_n, ios_alert_lat_ticks, ios_alert_lat_hist[6], ios_alert_spin_tries, ios_alert_spin_hits;
+static volatile unsigned long long ios_alert_stamp[4096];
+static inline unsigned ios_alert_slot( const void *entry ) { return (unsigned)(((ULONG_PTR)entry >> 2) & 4095); }
+static unsigned long long ios_alert_spin_ticks; static int ios_alert_spin_loaded;
+static double ios_ticks_per_us(void)
+{
+    static double v;
+    if (!v) { mach_timebase_info_data_t tb; mach_timebase_info( &tb ); v = 1000.0 * tb.denom / tb.numer; }
+    return v;
+}
 NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 {
     union tid_alert_entry *entry = get_tid_alert_entry( tid );
+    __sync_fetch_and_add( &ios_alert_wakes, 1 );
 
     TRACE( "%p\n", tid );
 
@@ -3539,6 +5333,32 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
+        /* iOS-Madeira ml482 (#86): NtAlertThreadByThreadId itself needs no TEB —
+         * it wakes a TARGET tid — but the two probes below read
+         * NtCurrentTeb()->ClientId.UniqueThread, i.e. TEB+0x48. Threads created
+         * directly by CEF/FEX have no TEB, so on those the probe (not the
+         * function) null-dereferenced and killed the app at exactly the moment
+         * the login-window popup brought new threads into this path (ml481:
+         * [host-fault] sig=11 addr=0x48 at NtAlertThreadByThreadId+0x10c, the
+         * last line of the log). Read the tid defensively; 0 means "unknown
+         * sender", which is all the diagnostics ever needed. */
+        TEB *self_teb = NtCurrentTeb();
+        unsigned int self_tid = self_teb ? (unsigned int)(ULONG_PTR)self_teb->ClientId.UniqueThread : 0;
+        /* iOS-Madeira ml400 (task #60): ring of recent alerts so a storming
+         * waiter can name its pounder — see [alert-storm] in
+         * NtWaitForAlertByThreadId. */
+        LONG pos = InterlockedIncrement( &ios_alert_ring_pos );
+        ios_alert_ring[pos & (IOS_ALERT_RING - 1)] =
+            (self_tid << 16) | ((unsigned int)(ULONG_PTR)tid & 0xffff);
+        /* ml407: did ANYONE (any ntdll copy) ever try to wake the parked pump? */
+        if (tid && tid == ios_pump_alert_tid)
+        {
+            static LONG n;
+            if (n < 40) { InterlockedIncrement( &n );
+                ERR( "[alert-unix] ALERT-SENT from=%04x -> pump tid=%04x futex=%p rev=ml482\n",
+                     (int)self_tid, (int)(ULONG_PTR)tid, entry ); }
+        }
+        ios_alert_stamp[ios_alert_slot( futex )] = mach_absolute_time();   /* ml1122 */
         if (!InterlockedExchange( futex, 1 ))
             futex_wake_one( futex );
         return STATUS_SUCCESS;
@@ -3554,7 +5374,6 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
             .data = 0,
             .udata = NULL
         };
-
         kevent( entry->kq, &signal_event, 1, NULL, 0, NULL );
         return STATUS_SUCCESS;
     }
@@ -3590,20 +5409,64 @@ static LONGLONG update_timeout( ULONGLONG end )
 /***********************************************************************
  *             NtWaitForAlertByThreadId (NTDLL.@)
  */
+/* madeira-bcd woa-recheck (tools/patch-wine-woa-recheck.py): the 32-bit ntdll's RtlWaitOnAddress waits an infinite
+ * wait out in slices of exactly MADEIRA_WOA_SLICE, re-checking its queue entry after each. With
+ * env.MADEIRA_WOA_RECHECK = 1 the slices of one park keep its [waiters] start time and count as infinite; otherwise a
+ * slice is waited out as the infinite wait it stands for (the old behaviour). Read at each slice. */
+#define MADEIRA_WOA_SLICE (-10000001)
+static int madeira_woa_recheck(void)
+{
+    const char *e = getenv( "MADEIRA_WOA_RECHECK" );
+
+    return e && e[0] == '1' && !e[1];
+}
+
 NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
 {
-    union tid_alert_entry *entry = get_tid_alert_entry( ULongToHandle(get_thread_data()->tid) );
+    IOS_ECO_POLL();   /* ml1133 */
+    __sync_fetch_and_add( &ios_alert_waits, 1 );   /* ml1115 */
+    union tid_alert_entry *entry = get_tid_alert_entry( NtCurrentTeb()->ClientId.UniqueThread );
+    /* iOS-Madeira ml406 (task #60): unix-side tap for beacon-marked threads
+     * (TEB->Instrumentation[10] == 'PUMP', stamped by the EC chrome-ipc
+     * wrappers).  The pump entered an alert-wait post-wake WITHOUT hitting
+     * the EC-side [pump-op] wrapper — native-aarch64-ntdll routes bypass it,
+     * but every PE route lands here.  Logs which alert-waits the marked
+     * threads actually make, with the futex entry address (maps to a tid
+     * offline: ((addr & 0xffff) / 4 + 1) * 4). */
+    int ios_marked = (NtCurrentTeb()->Instrumentation[10] == (void *)(ULONG_PTR)0x504d5550);
+    static LONG ios_alert_unix_n;
+
+    /* ml407: remember the marked thread's tid so the ALERT side (which runs on
+     * OTHER threads, possibly against a different PE ntdll copy) can report
+     * whether anyone ever tries to wake it — the unix lib is the single shared
+     * copy every route passes through. */
+    if (ios_marked) ios_pump_alert_tid = NtCurrentTeb()->ClientId.UniqueThread;
 
     TRACE( "%p %s\n", address, debugstr_timeout( timeout ) );
 
     if (!entry) return STATUS_INVALID_CID;
+
+    if (ios_marked && ios_alert_unix_n < 120)
+    {
+        InterlockedIncrement( &ios_alert_unix_n );
+        ERR( "[alert-unix] tid=%04x WAIT addr=%p timeout=%s futex=%p\n",
+             (int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, address,
+             timeout ? wine_dbgstr_longlong( timeout->QuadPart ) : "INF", (void *)entry );
+    }
 
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
         ULONGLONG end;
         int ret;
+        int ios_wslot;
+        int ios_woa_slice = timeout && timeout->QuadPart == MADEIRA_WOA_SLICE;   /* madeira-bcd woa-recheck */
 
+        if (ios_woa_slice && !madeira_woa_recheck())
+        {
+            timeout = NULL;   /* madeira-bcd woa-recheck not on: the infinite wait the slice stands for */
+            ios_woa_slice = 0;
+        }
         if (timeout)
         {
             if (timeout->QuadPart == TIMEOUT_INFINITE)
@@ -3612,8 +5475,40 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
                 end = get_absolute_timeout( timeout );
         }
 
+        /* ml440 (#74): register this park; addr NULL uses sentinel 0x1 so the
+         * park still counts.  Registered after INFINITE normalization so inf
+         * is accurate. */
+        ios_wslot = ios_alert_waiter_slot( NtCurrentTeb()->ClientId.UniqueThread );
+        if (ios_wslot >= 0)
+        {
+            LARGE_INTEGER ios_wnow;
+            NtQuerySystemTime( &ios_wnow );
+            /* madeira-bcd woa-recheck: the next slice of the same park keeps its start and counts as infinite */
+            if (!ios_woa_slice || ios_alert_waiters[ios_wslot].slice != (address ? address : (const void *)0x1))
+                ios_alert_waiters[ios_wslot].since = ios_wnow.QuadPart;
+            ios_alert_waiters[ios_wslot].inf = !timeout || ios_woa_slice;
+            ios_alert_waiters[ios_wslot].slice = NULL;
+            ios_alert_waiters[ios_wslot].addr = address ? address : (const void *)0x1;
+        }
+
+        if (!ios_alert_spin_loaded)   /* ml1122: madeira.cfg alert-spin-us (default 0) */
+        {
+            long long us = madeira_cfg_int( "alert-spin-us", 0 );
+            if (us < 0) us = 0; if (us > 200) us = 200;
+            ios_alert_spin_ticks = (unsigned long long)(us * ios_ticks_per_us());
+            ios_alert_spin_loaded = 1;
+            fprintf( stderr, "[sync-census] ml1122 alert spin before sleeping: %lld us\n", us );
+        }
+        if (ios_alert_spin_ticks && !*(volatile LONG *)futex)
+        {
+            unsigned long long spin_end = mach_absolute_time() + ios_alert_spin_ticks;
+            __sync_fetch_and_add( &ios_alert_spin_tries, 1 );
+            while (!*(volatile LONG *)futex && mach_absolute_time() < spin_end) __asm__ __volatile__( "yield" );
+            if (*(volatile LONG *)futex) __sync_fetch_and_add( &ios_alert_spin_hits, 1 );
+        }
         while (!InterlockedExchange( futex, 0 ))
         {
+            unsigned long long ios_woke;
             if (timeout)
             {
                 LONGLONG timeleft = update_timeout( end );
@@ -3625,8 +5520,67 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             }
             else
                 ret = futex_wait( futex, 0, NULL );
+            ios_woke = mach_absolute_time();   /* ml1122 */
+            if (*(volatile LONG *)futex)
+            {
+                unsigned long long st = ios_alert_stamp[ios_alert_slot( futex )];
+                if (st && ios_woke > st)
+                {
+                    unsigned long long d = ios_woke - st; double us = d / ios_ticks_per_us();
+                    int b = us < 5 ? 0 : us < 20 ? 1 : us < 50 ? 2 : us < 100 ? 3 : us < 500 ? 4 : 5;
+                    __sync_fetch_and_add( &ios_alert_lat_n, 1 ); __sync_fetch_and_add( &ios_alert_lat_ticks, d );
+                    __sync_fetch_and_add( &ios_alert_lat_hist[b], 1 );
+                }
+            }
 
-            if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+            if (ret == -1 && errno == ETIMEDOUT)
+            {
+                if (ios_wslot >= 0)
+                {
+                    /* madeira-bcd woa-recheck: a slice that timed out leaves its park open for the next slice */
+                    ios_alert_waiters[ios_wslot].slice = ios_woa_slice ? ios_alert_waiters[ios_wslot].addr : NULL;
+                    ios_alert_waiters[ios_wslot].addr = NULL;
+                }
+                if (ios_marked && ios_alert_unix_n < 120) { InterlockedIncrement( &ios_alert_unix_n );
+                    ERR( "[alert-unix] tid=%04x -> TIMEOUT\n",
+                         (int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread ); }
+                return STATUS_TIMEOUT;
+            }
+        }
+        if (ios_wslot >= 0) ios_alert_waiters[ios_wslot].addr = NULL;
+        if (ios_marked && ios_alert_unix_n < 120) { InterlockedIncrement( &ios_alert_unix_n );
+            ERR( "[alert-unix] tid=%04x -> ALERTED\n",
+                 (int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread ); }
+        /* iOS-Madeira ml400 (task #60): detect an alert STORM — one thread
+         * getting instant-ALERTED over and over (ml400: webhelper 00c8, 40+
+         * consecutive on INFINITE waits).  Every 16th consecutive hit, dump
+         * the last 16 alert-ring pairs; the from-tids name the pounder.
+         * Recycled-tid theory: a stale waiter list in another pseudo-process
+         * keeps alerting a dead thread's tid now owned by this victim. */
+        {
+            static int storm_n, dump_n;
+            static void *storm_tid;
+            void *cur = NtCurrentTeb()->ClientId.UniqueThread;
+            if (cur == storm_tid) storm_n++;
+            else { storm_tid = cur; storm_n = 1; }
+            if (storm_n >= 16 && (storm_n & 15) == 0 && dump_n < 20)
+            {
+                LONG pos = ios_alert_ring_pos;
+                int i;
+                dump_n++;
+                ERR( "[alert-storm] tid=%04x consecutive=%d ring(from->to):"
+                     " %04x->%04x %04x->%04x %04x->%04x %04x->%04x"
+                     " %04x->%04x %04x->%04x %04x->%04x %04x->%04x\n",
+                     (int)(ULONG_PTR)cur, storm_n,
+                     ios_alert_ring[(pos-0)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-0)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-1)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-1)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-2)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-2)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-3)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-3)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-4)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-4)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-5)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-5)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-6)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-6)&(IOS_ALERT_RING-1)] & 0xffff,
+                     ios_alert_ring[(pos-7)&(IOS_ALERT_RING-1)] >> 16, ios_alert_ring[(pos-7)&(IOS_ALERT_RING-1)] & 0xffff );
+            }
         }
         return STATUS_ALERTED;
     }
@@ -3726,9 +5680,13 @@ NTSTATUS WINAPI NtConvertBetweenAuxiliaryCounterAndPerformanceCounter( ULONG fla
     return STATUS_NOT_SUPPORTED;
 }
 
-/***********************************************************************
- *           NtOpenPrivateNamespace (NTDLL.@)
- */
+/* Modified by BCD 2026-12-16 for the RC2 public Unix API and syscall table. */
+unsigned int wine_server_alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
+                                                 data_size_t *ret_len )
+{
+    return alloc_object_attributes( attr, ret, ret_len );
+}
+
 NTSTATUS WINAPI NtOpenPrivateNamespace( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr, const OBJECT_BOUNDARY_DESCRIPTOR *descriptor )
 {
     FIXME( "%p, %#x, %p, %p stub.\n", handle, access, attr, descriptor );

@@ -15,6 +15,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Modified by BCD on 2026-12-16 for the iOS audio driver. LGPL-2.1-or-later. */
 
 #define COBJMACROS
 
@@ -945,9 +946,14 @@ static IAudioFormatEnumeratorVtbl IAudioFormatEnumerator_vtbl = {
 
 HRESULT SpatialAudioClient_Create(IMMDevice *mmdev, ISpatialAudioClient **out)
 {
+    MMDevice *device = CONTAINING_RECORD(mmdev, MMDevice, IMMDevice_iface);
+    struct is_format_supported_params probe = {0};
     SpatialAudioImpl *obj;
+    char *name;
 
-    obj = calloc(1, sizeof(*obj));
+    *out = NULL;
+    if (!(obj = calloc(1, sizeof(*obj))))
+        return E_OUTOFMEMORY;
 
     obj->ref = 1;
     obj->ISpatialAudioClient_iface.lpVtbl = &ISpatialAudioClient_vtbl;
@@ -960,6 +966,26 @@ HRESULT SpatialAudioClient_Create(IMMDevice *mmdev, ISpatialAudioClient **out)
     obj->object_fmtex.Format.nBlockAlign = (obj->object_fmtex.Format.nChannels * obj->object_fmtex.Format.wBitsPerSample) / 8;
     obj->object_fmtex.Format.nAvgBytesPerSec = obj->object_fmtex.Format.nSamplesPerSec * obj->object_fmtex.Format.nBlockAlign;
     obj->object_fmtex.Format.cbSize = 0;
+
+    /* Ask the iOS driver directly. IsFormatSupported can answer S_FALSE
+     * before reaching it when the mono object differs from the stereo mix.
+     * This preserves the driver policy for MADEIRA_AUDIO_SPATIAL=0. */
+    if (!get_device_name_from_guid(&device->devguid, &name, &probe.flow))
+    {
+        free(obj);
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    probe.device = name;
+    probe.share = AUDCLNT_SHAREMODE_SHARED;
+    probe.fmt_in = &obj->object_fmtex.Format;
+    probe.result = E_FAIL;
+    wine_unix_call(is_format_supported, &probe);
+    free(name);
+    if (FAILED(probe.result))
+    {
+        free(obj);
+        return probe.result;
+    }
 
     obj->mmdev = mmdev;
     IMMDevice_AddRef(mmdev);

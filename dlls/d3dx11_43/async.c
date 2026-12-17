@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for the Wine 12 RC2 compiler. */
 /*
  * Copyright 2016 Matteo Bruni for CodeWeavers
  *
@@ -211,6 +212,8 @@ HRESULT WINAPI D3DX11CompileFromMemory(const char *data, SIZE_T data_size, const
         const char *target, UINT sflags, UINT eflags, ID3DX11ThreadPump *pump, ID3D10Blob **shader,
         ID3D10Blob **error_messages, HRESULT *hresult)
 {
+    HRESULT hr;
+
     TRACE("data %s, data_size %Iu, filename %s, defines %p, include %p, entry_point %s, target %s, "
             "sflags %#x, eflags %#x, pump %p, shader %p, error_messages %p, hresult %p.\n",
             debugstr_an(data, data_size), data_size, debugstr_a(filename), defines, include,
@@ -220,8 +223,12 @@ HRESULT WINAPI D3DX11CompileFromMemory(const char *data, SIZE_T data_size, const
     if (pump)
         FIXME("Unimplemented ID3DX11ThreadPump handling.\n");
 
-    return D3DCompile(data, data_size, filename, defines, include, entry_point, target,
+    hr = D3DCompile(data, data_size, filename, defines, include, entry_point, target,
             sflags, eflags, shader, error_messages);
+    /* madeira-bcd: d3dx hresult (patch-wine-d3dx-hresult.py) */
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX11CompileFromFileA(const char *filename, const D3D10_SHADER_MACRO *defines,

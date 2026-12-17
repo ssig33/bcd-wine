@@ -483,6 +483,98 @@ void client_do_args( PMIDL_STUB_MESSAGE pStubMsg, PFORMAT_STRING pFormat, enum s
     const NDR_PARAM_OIF *params = (const NDR_PARAM_OIF *)pFormat;
     unsigned int i;
 
+    /* iOS-Madeira ml175 PROBE: Steam dies at ndr_marshall.c:7024 `*ccontext = NULL` with
+     * ccontext == 0x10, and pArg is computed below as StackTop + stack_offset — so a
+     * StackTop of 0 or 0x10 explains the value exactly.
+     *
+     * Suspected cause: NdrClientCall2/3 are __attribute__((naked)) variadic ARM64EC
+     * functions whose thunk does `stp x2,x3,[x4,#-0x10]!; mov x2,x4`, i.e. it REQUIRES x4
+     * to point at the caller's stack-argument area. x4 is R10 in the EC register map, and
+     * only the x64->EC entry thunk establishes it. llvm-nm shows NdrClientCall2,
+     * NdrClientCall3, NdrAsyncClientCall and Ndr64AsyncClientCall all have ZERO
+     * $ientry_thunk bindings (rpcrt4 has 23 for other functions), so a call arriving from
+     * emulated x64 code would run with x4 = whatever R10 held.
+     *
+     * Log any implausible StackTop. If StackTop is tiny here, the thunk/ABI path is
+     * confirmed and the fix belongs at the EC entry, not in the NDR layer. */
+    if ((ULONG_PTR)pStubMsg->StackTop < 0x10000)
+    {
+        static int reported;
+        if (reported < 8)
+        {
+            reported++;
+            ERR("[ec-stacktop] BAD StackTop=%p phase=%d nparams=%u first_offset=0x%x\n",
+                pStubMsg->StackTop, phase, number_of_params,
+                number_of_params ? params[0].stack_offset : 0);
+        }
+    }
+
+    /* iOS-Madeira ml216 PROBE: is the argument window shifted by exactly one 8-byte slot?
+     *
+     * Steam faults in #NdrContextHandleUnmarshall+0xcc (ndr_marshall.c:7024) with
+     * ccontext == 0x10. The [ec-stacktop] probe above tested "StackTop is tiny" and
+     * correctly stayed silent -- StackTop is a large, valid pointer. The surviving
+     * hypothesis is a SHIFT, not a bogus base: FEX's ARM64EC entry path takes
+     *   ret_sp_misaligned:  adrp lr, X64ReturnInstr ; br x17
+     * without popping the return address, so the entry thunk's `add x4, x4, #0x20` lands
+     * on RSP+0x20 instead of RSP+0x28 -- every stack argument off by one slot. The normal
+     * path pops first (`ldr lr,[x4],#0x8`) and is correct.
+     *
+     * Test it directly: a shifted window shows an implausible tiny value where we read AND
+     * a plausible pointer one slot away. Self-targeting on that signature rather than a
+     * first-N cap, so early boot RPC traffic cannot exhaust the budget before the failing
+     * call. Neighbours are printed either way, so "not shifted" is a real answer rather
+     * than silence. Diagnostic only -- no behaviour change. */
+    {
+        static int shift_reports;
+        unsigned int j;
+
+        for (j = 0; pStubMsg->StackTop && j < number_of_params && shift_reports < 10; j++)
+        {
+            const ULONG_PTR *slot = (const ULONG_PTR *)(pStubMsg->StackTop + params[j].stack_offset);
+            ULONG_PTR here = slot[0];
+
+            if (here == 0 || here >= 0x10000) continue;   /* plausible -- not our signature */
+
+            shift_reports++;
+            ERR( "[ndr-shift] param%u off=0x%x phase=%d StackTop=%p | prev=%p HERE=%p "
+                 "next=%p next2=%p\n",
+                 j, params[j].stack_offset, phase, pStubMsg->StackTop,
+                 (void *)slot[-1], (void *)here, (void *)slot[1], (void *)slot[2] );
+
+            /* ml229: dump EVERY param with what the format string says about it.
+             *
+             * Established so far: the interface is svcctl / ROpenSCManagerW, the caller is
+             * sechost.dll, and the frame model is CORRECT (the return address sits at
+             * StackTop-0x18, so StackTop == RSP+0x18 exactly as designed -- there is no
+             * 8-byte shift; that earlier inference was wrong). Params 0 and 1, which the
+             * entry thunk spills from x2/x3, arrive correctly as NULL/NULL. Only params 2
+             * and 3 -- the ones passed on the CALLER'S STACK -- are wrong, and they look
+             * like each other's values.
+             *
+             * Rather than infer intent from value shapes again, print each param's declared
+             * offset and attribute bits next to the raw slot contents, so what NDR expects
+             * at each offset can be read directly instead of guessed. */
+            {
+                unsigned int q;
+
+                for (q = 0; q < number_of_params && q < 8; q++)
+                {
+                    const ULONG_PTR *s2 =
+                        (const ULONG_PTR *)(pStubMsg->StackTop + params[q].stack_offset);
+
+                    ERR( "[ndr-param]   [%u] off=0x%-4x val=%p | IsBasetype=%d IsSimpleRef=%d "
+                         "IsIn=%d IsOut=%d IsRet=%d ByValue=%d type_off=0x%x\n",
+                         q, params[q].stack_offset, (void *)s2[0],
+                         params[q].attr.IsBasetype, params[q].attr.IsSimpleRef,
+                         params[q].attr.IsIn, params[q].attr.IsOut,
+                         params[q].attr.IsReturn, params[q].attr.IsByValue,
+                         params[q].u.type_offset );
+                }
+            }
+        }
+    }
+
     for (i = 0; i < number_of_params; i++)
     {
         unsigned char *pArg = pStubMsg->StackTop + params[i].stack_offset;

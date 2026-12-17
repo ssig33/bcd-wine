@@ -18,6 +18,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Modified by BCD on 2026-12-16 for the iOS audio driver. LGPL-2.1-or-later. */
 
 #define COBJMACROS
 
@@ -192,11 +193,24 @@ static void dump_fmt(const WAVEFORMATEX *fmt)
     }
 }
 
-static HRESULT stream_release(stream_handle stream)
+/* The iOS driver joins this worker before releasing its ring and handle.
+ * client_Release() keeps the client alive until that join has completed. */
+static DWORD CALLBACK ios_audio_timer(void *arg)
+{
+    struct audio_client *client = arg;
+    struct timer_loop_params params = {client->stream};
+
+    SetThreadDescription(GetCurrentThread(), L"audio_client_timer");
+    wine_unix_call(timer_loop, &params);
+    return 0;
+}
+
+static HRESULT stream_release(stream_handle stream, HANDLE timer_thread)
 {
     struct release_stream_params params;
 
     params.stream = stream;
+    params.timer_thread = timer_thread;
     wine_unix_call(release_stream, &params);
 
     return params.result;
@@ -446,7 +460,8 @@ static HRESULT stream_init(struct audio_client *client, const BOOLEAN force_def_
         return AUDCLNT_E_ALREADY_INITIALIZED;
     }
 
-    wine_unix_call( main_loop_start, NULL );
+    /* ios_main_loop only signals a startup event. There is no event
+     * to wait for when the driver starts on the calling thread. */
 
     if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) {
         struct get_loopback_capture_device_params params;
@@ -517,7 +532,7 @@ static HRESULT stream_init(struct audio_client *client, const BOOLEAN force_def_
 
 exit:
     if (FAILED(params.result)) {
-        stream_release(stream);
+        stream_release(stream, NULL);
         free(client->vols);
         client->vols = NULL;
     } else {
@@ -705,7 +720,7 @@ static ULONG WINAPI client_Release(IAudioClient3 *iface)
         free(This->vols);
 
         if (This->stream)
-            stream_release(This->stream);
+            stream_release(This->stream, This->timer_thread);
 
         free(This->device_name);
         free(This);
@@ -918,6 +933,20 @@ static HRESULT WINAPI client_Start(IAudioClient3 *iface)
 
     params.stream = This->stream;
     wine_unix_call(start, &params);
+
+    /* Serialize initial creation with Start. Reuse this worker after Stop.
+     * The iOS timer also handles late event registration and interruptions. */
+    if (SUCCEEDED(params.result) && !This->timer_thread)
+    {
+        This->timer_thread = CreateThread(NULL, 0, ios_audio_timer, This, 0, NULL);
+        if (This->timer_thread)
+            SetThreadPriority(This->timer_thread, THREAD_PRIORITY_TIME_CRITICAL);
+        else
+        {
+            IAudioClient3_Stop(iface);
+            params.result = E_FAIL;
+        }
+    }
 
     sessions_unlock();
 

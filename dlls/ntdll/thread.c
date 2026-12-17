@@ -239,6 +239,20 @@ void WINAPI RtlExitUserThread( ULONG status )
 {
     ULONG last;
 
+    /* iOS-Madeira ml806: name the SELF-shutdown path.
+     *
+     * A render thread exits while still owning a critical section and eight
+     * threads deadlock behind it permanently. The unix-side NtTerminateThread
+     * probe sees the tail of this (line below, with self=1), but only here are
+     * the exit STATUS and the CALLER visible -- and only here is it before
+     * LdrShutdownThread, which is the last point at which anything could still
+     * release what this thread holds. "It shut itself down after a timeout" and
+     * "something told it to stop" need different fixes, and the wineserver's
+     * violent=0 distinguishes neither. */
+    ERR( "[thr-exit] ml806 RtlExitUserThread tid=%04x status=%08x caller=%p\n",
+         (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+         (unsigned)status, __builtin_return_address(0) );
+
     NtQueryInformationThread( GetCurrentThread(), ThreadAmILastThread, &last, sizeof(last), NULL );
     if (last) RtlExitUserProcess( status );
     LdrShutdownThread();
@@ -609,7 +623,13 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH RtlFlsFree( ULONG index )
 
         if (fls->fls_data_chunks[chunk_index] && fls->fls_data_chunks[chunk_index][idx + 1])
         {
-            if (callback != (void *)~(ULONG_PTR)0)
+            /* ml384: the UCRT stores (void*)-1 as a reservation sentinel between
+             * FlsSetValue(idx,-1) and the real ptd store; its destroy_fls does NOT
+             * guard -1, so delivering it means free(-1) -> PartitionAlloc crash
+             * (family B, ml372/378/381/384). Windows never delivers it. */
+            if (fls->fls_data_chunks[chunk_index][idx + 1] == (void *)~(ULONG_PTR)0)
+                ERR( "[fls-sweep] skipping sentinel -1 for index %lu (FlsFree)\n", index );
+            else if (callback != (void *)~(ULONG_PTR)0)
             {
                 TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback,
                         fls->fls_data_chunks[chunk_index][idx + 1]);
@@ -706,7 +726,15 @@ void WINAPI DECLSPEC_HOTPATCH RtlProcessFlsData( void *teb_fls_data, ULONG flags
                 if (!fls->fls_data_chunks[i][index + 1])
                     continue;
 
-                if (callback && callback != (void *)~(ULONG_PTR)0)
+                /* ml384: never deliver the UCRT's (void*)-1 reservation sentinel to a
+                 * callback — destroy_fls does not guard it and free(-1) kills the
+                 * process in PartitionAlloc (family B). A thread that exits inside
+                 * the FlsSetValue(idx,-1) .. FlsSetValue(idx,ptd) window (huge under
+                 * emulation) leaves the sentinel in its slot. */
+                if (fls->fls_data_chunks[i][index + 1] == (void *)~(ULONG_PTR)0)
+                    ERR( "[fls-sweep] skipping sentinel -1 at chunk %u index %u (thread exit)\n",
+                         i, index );
+                else if (callback && callback != (void *)~(ULONG_PTR)0)
                 {
                     TRACE_(relay)("Calling FLS callback %p, arg %p.\n", callback,
                             fls->fls_data_chunks[i][index + 1]);

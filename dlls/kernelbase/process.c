@@ -912,10 +912,36 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetProcessId( HANDLE process )
 /**********************************************************************
  *           GetProcessMitigationPolicy   (kernelbase.@)
  */
+/* madeira-bcd: env.MADEIRA_ZERO_MITIGATION_POLICY=1 (only the exact value 1; unset, 0 or anything else changes nothing).
+ *
+ * The stub below answers TRUE and writes nothing, so a caller that trusts the answer reads whatever its stack held. ChakraCore's
+ * GlobalSecurityPolicy (a static constructor, run when ChakraCore.dll loads) does: it asks for ProcessControlFlowGuardPolicy into an
+ * uninitialised PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY, and when EnableControlFlowGuard (bit 0) happens to be set it looks up
+ * SetProcessValidCallTargets in api-ms-win-core-memory-l1-1-3.dll, which this Wine does not export, and calls
+ * RaiseFailFastException( NULL, NULL, FAIL_FAST_GENERATE_EXCEPTION_ADDRESS ): exit c0000602 within a second of the start
+ * (Glyphica: Typing Survival, neosphere.exe, the Sphere engine; two logs of build 592, iPad16,3). With the switch on the policy
+ * structure is zeroed: "no mitigation is enabled", which is what this Wine implements. Callers that never pass a buffer
+ * (NULL, or longer than any policy structure) are not touched. */
+static BOOL zero_mitigation_policy_enabled(void)
+{
+    static LONG enabled = -1;
+
+    if (enabled < 0)
+    {
+        WCHAR value[4];
+        DWORD err = GetLastError();
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_ZERO_MITIGATION_POLICY", value, ARRAY_SIZE(value) );
+        enabled = (len == 1 && value[0] == '1');
+        SetLastError( err );
+    }
+    return enabled;
+}
+
 BOOL WINAPI /* DECLSPEC_HOTPATCH */ GetProcessMitigationPolicy( HANDLE process, PROCESS_MITIGATION_POLICY policy,
                                                           void *buffer, SIZE_T length )
 {
     FIXME( "(%p, %u, %p, %Iu): stub\n", process, policy, buffer, length );
+    if (buffer && length && length <= 16 && zero_mitigation_policy_enabled()) memset( buffer, 0, length );
     return TRUE;
 }
 
@@ -1044,9 +1070,37 @@ BOOL WINAPI DECLSPEC_HOTPATCH IsEnclaveTypeSupported( DWORD enclave_type )
 /**********************************************************************
  *           IsWow64Process2   (kernelbase.@)
  */
+/* madeira-bcd x64-machine (tools/patch-wine-x64-machine.py): env MADEIRA_X64_MACHINE = 1 makes the native machine
+ * an application sees AMD64 instead of ARM64 (BeamNG.drive's launcher picks its native ARM64 build otherwise).
+ * Nothing changes without it. */
+static BOOL madeira_x64_machine(void)
+{
+    static LONG state;    /* 0 not read yet, 1 off, 2 on */
+    WCHAR buf[4];
+    LONG s = state;
+
+    if (!s)
+    {
+        DWORD len = GetEnvironmentVariableW( L"MADEIRA_X64_MACHINE", buf, ARRAY_SIZE(buf) );
+        s = (len == 1 && buf[0] == '1') ? 2 : 1;
+        state = s;
+    }
+    return s == 2;
+}
+
 BOOL WINAPI DECLSPEC_HOTPATCH IsWow64Process2( HANDLE process, USHORT *machine, USHORT *native_machine )
 {
-    return set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ));
+    BOOL ret = set_ntstatus( RtlWow64GetProcessMachines( process, machine, native_machine ));
+
+    if (ret && native_machine && *native_machine == IMAGE_FILE_MACHINE_ARM64 && madeira_x64_machine())
+    {
+        static LONG logged;
+        if (InterlockedIncrement( &logged ) <= 4)
+            ERR( "[x64-machine] IsWow64Process2(process=%p) machine=%04x: native ARM64 reported as AMD64 "
+                 "(env.MADEIRA_X64_MACHINE = 1)\n", process, machine ? *machine : 0 );
+        *native_machine = IMAGE_FILE_MACHINE_AMD64;
+    }
+    return ret;
 }
 
 

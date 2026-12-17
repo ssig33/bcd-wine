@@ -1,3 +1,4 @@
+/* Modified by BCD on 2026-12-16 for the Wine 12 RC2 compiler. */
 /*
  * HLSL optimization and code generation
  *
@@ -16092,6 +16093,53 @@ fail:
     return false;
 }
 
+/* madeira-bcd: hlsl loop fallback (tools/patch-wine-vkd3d-loop-fallback.py, round 707, S.T.A.L.K.E.R. Call of Pripyat 13CYSY): with
+ * env.MADEIRA_HLSL_LOOP_FALLBACK set, a loop the unroller gave up on is written as N guarded copies of its body when the target is below
+ * Shader Model 4 (its writer has no loop instruction). 1 means 64, a whole number from 8 to 256 means that count; unset, 0 or anything
+ * else means off. Read once per process. */
+static unsigned int madeira_hlsl_loop_fallback(void)
+{
+    static int copies = -1;
+
+    if (copies < 0)
+    {
+        const char *value = getenv("MADEIRA_HLSL_LOOP_FALLBACK"), *p;
+        unsigned int n = 0;
+
+        copies = 0;
+        if (value && value[0])
+        {
+            for (p = value; *p >= '0' && *p <= '9' && n < 1000; ++p)
+                n = n * 10 + (*p - '0');
+            if (*p)
+                n = 0;
+            copies = n == 1 ? 64 : (n >= 8 && n <= 256 ? n : 0);
+        }
+    }
+    return copies;
+}
+
+/* madeira-bcd: hlsl loop fallback: the second try for a loop whose first try failed. The failed try leaves the loop as it was, and an
+ * explicit limit makes the unroller stop quietly with iterations left, so the loop becomes N guarded copies. Not for an explicit limit
+ * (that was the first try), a forced [unroll] (its error is recorded) or Shader Model 4 and later (real loops). */
+static bool madeira_hlsl_unroll_fallback(struct hlsl_ctx *ctx, struct hlsl_block *program, struct hlsl_ir_loop *loop,
+        unsigned int unroll_limit)
+{
+    static uint32_t reported;
+    unsigned int copies;
+
+    if (unroll_limit || loop->unroll_type == HLSL_LOOP_FORCE_UNROLL || hlsl_version_ge(ctx, 4, 0))
+        return false;
+    if (!(copies = madeira_hlsl_loop_fallback()))
+        return false;
+    if (!loop_unrolling_unroll_loop(ctx, program, loop, copies, false))
+        return false;
+
+    if (vkd3d_atomic_increment_u32(&reported) == 1)
+        ERR("[hlsl-loop-fallback] madeira-bcd: a loop is written as %u guarded copies\n", copies);
+    return true;
+}
+
 static bool unroll_loops(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *context)
 {
     struct hlsl_block *program = context;
@@ -16122,7 +16170,8 @@ static bool unroll_loops(struct hlsl_ctx *ctx, struct hlsl_ir_node *node, void *
         unroll_limit = c->value.u[0].u;
     }
 
-    if (!loop_unrolling_unroll_loop(ctx, program, loop, unroll_limit, false))
+    if (!loop_unrolling_unroll_loop(ctx, program, loop, unroll_limit, false)
+            && !madeira_hlsl_unroll_fallback(ctx, program, loop, unroll_limit)) /* madeira-bcd: hlsl loop fallback */
         loop->unroll_type = HLSL_LOOP_FORCE_LOOP;
 
     return true;

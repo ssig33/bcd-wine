@@ -58,6 +58,16 @@ static UNICODE_STRING *get_machine_name( USHORT machine, UNICODE_STRING *str )
     return str;
 }
 
+/* madeira-bcd x64-machine (tools/patch-wine-x64-machine.py): is env.MADEIRA_X64_MACHINE = 1 in this environment? */
+static BOOL madeira_x64_machine( WCHAR *env )
+{
+    UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"MADEIRA_X64_MACHINE" );
+    WCHAR buf[4];
+    UNICODE_STRING valW = { 0, sizeof(buf), buf };
+
+    return !RtlQueryEnvironmentVariable_U( env, &nameW, &valW ) && valW.Length == sizeof(WCHAR) && buf[0] == '1';
+}
+
 /***********************************************************************
  *           set_wow64_environment
  *
@@ -78,6 +88,8 @@ static void set_wow64_environment( WCHAR **env )
     if (!is_win64 && NtCurrentTeb()->WowTebOffset)
     {
         RtlWow64GetProcessMachines( GetCurrentProcess(), NULL, &machine );
+        if (machine == IMAGE_FILE_MACHINE_ARM64 && madeira_x64_machine( *env ))   /* madeira-bcd x64-machine */
+            machine = IMAGE_FILE_MACHINE_AMD64;
         RtlSetEnvironmentVariable( env, &arch6432_strW, get_machine_name( machine, &nameW ));
     }
     else RtlSetEnvironmentVariable( env, &arch6432_strW, NULL );

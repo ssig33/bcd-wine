@@ -34,7 +34,54 @@
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "wine/exception.h"
+#include "unixlib.h"   /* ml672: ios_jit_alias_probe_params */
 #include "ntdll_misc.h"
+
+/* ml1131: [xp-api] probe block (measurement only). Exported as DATA
+ * (ntdll.spec: ios_xp_nt) and read once a second by ntdll-unix's sampler
+ * (server_ios.c), which finds it through the game process's own module list.
+ * Only CONTENDED lock paths and wait/wake-by-address are counted here (they are
+ * slow paths already); call RATES come from FEX's x64->EC call sampler. Layout
+ * is mirrored in server_ios.c (struct ios_xp_nt_view): append only. */
+struct ios_xp_nt ios_xp_nt;   /* layout: ntdll_misc.h */
+
+static inline ULONGLONG ios_xp_ticks(void)
+{
+#if defined(__aarch64__) || defined(__arm64ec__)
+    ULONGLONG v;
+    __asm__ __volatile__( "mrs %0, cntvct_el0" : "=r"(v) );
+    return v;
+#else
+    return 0;  /* the ARM counter diagnostics do not apply to i386 */
+#endif
+}
+void ios_xp_nt_init(void)
+{
+#if defined(__aarch64__) || defined(__arm64ec__)
+    if (!ios_xp_nt.freq)
+    {
+        ULONGLONG f;
+        __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r"(f) );
+        ios_xp_nt.freq = f;
+        ios_xp_nt.magic = 0x31544e5058444d41ull;   /* 'AMDXPNT1' */
+    }
+#endif
+}
+static void ios_xp_cs_waited( RTL_CRITICAL_SECTION *crit, ULONGLONG t0 )
+{
+#if defined(__aarch64__) || defined(__arm64ec__)
+    ULONGLONG d = ios_xp_ticks() - t0, us;
+    LONG64 idx;
+    ios_xp_nt_init();
+    us = ios_xp_nt.freq ? d * 1000000 / ios_xp_nt.freq : 0;
+    InterlockedIncrement64( &ios_xp_nt.cs_contended );
+    if (!crit->SpinCount) InterlockedIncrement64( &ios_xp_nt.cs_contended_spin0 );
+    InterlockedExchangeAdd64( &ios_xp_nt.cs_wait_ticks, (LONG64)d );
+    InterlockedIncrement64( &ios_xp_nt.cs_wait_hist[us < 2 ? 0 : us < 10 ? 1 : us < 50 ? 2 : us < 200 ? 3 : us < 1000 ? 4 : 5] );
+    idx = InterlockedIncrement64( &ios_xp_nt.cs_ring_idx );
+    if (!(idx & 3)) ios_xp_nt.cs_ring[(idx >> 2) & 1023] = (ULONG_PTR)crit;
+#endif
+}
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 WINE_DECLARE_DEBUG_CHANNEL(relay);
@@ -197,6 +244,106 @@ static ULONG crit_sect_default_flags(void)
 /******************************************************************************
  *      RtlInitializeCriticalSection   (NTDLL.@)
  */
+/* ---- ml673: GENERATION-AWARE CRITICAL SECTION LIFECYCLE -----------------
+ *
+ * ml672 answered two questions and botched a third:
+ *   - RX and RW agree, so this is not alias divergence.
+ *   - The fatal section's neighbours are coherent.
+ *   - "never deleted" was NOT established: the delete log capped at 64 events
+ *     with no generation tracking, so absence there proved nothing.
+ *
+ * And an emulated-store watch would miss the write entirely -- [wr-strip]
+ * restores write permission to the page after the first fault, so later stores
+ * execute natively and never reach the Mach emulator.
+ *
+ * So: watch the FIELD's state machine instead of the writes. LockSemaphore is
+ * 0 until a waiter needs it, then becomes a real handle via one CAS. Capture
+ * every section born inside an anon-JIT alias, then report the FIRST time the
+ * field leaves {0,1} for something that is not a handle we created. Generation
+ * counting makes delete/reuse genuinely testable rather than assumed.
+ *
+ * Note also: the observed low dword 0x70 is an EVENT handle, not a semaphore --
+ * so even that half is the wrong object type, which argues against a simple
+ * torn write of a correct value. */
+#define IOS_CS_TRACK 512
+static struct ios_cs_slot
+{
+    ULONG64 crit;
+    ULONG64 sem_at_init;
+    ULONG64 alias_base;
+    ULONG   generation;     /* bumped on delete -- reuse shows as gen > 0 */
+    ULONG   deleted;
+    ULONG   reported;
+} ios_cs_tab[IOS_CS_TRACK];
+static LONG ios_cs_init_logged, ios_cs_trans_logged;
+
+static struct ios_cs_slot *ios_cs_slot_for( const void *crit, int create )
+{
+    ULONG64 k = (ULONG64)(ULONG_PTR)crit;
+    unsigned h = (unsigned)((k >> 4) % IOS_CS_TRACK), i;
+    for (i = 0; i < IOS_CS_TRACK; i++)
+    {
+        struct ios_cs_slot *sl = &ios_cs_tab[(h + i) % IOS_CS_TRACK];
+        if (sl->crit == k) return sl;
+        if (!sl->crit)
+        {
+            if (!create) return NULL;
+            sl->crit = k;
+            return sl;
+        }
+    }
+    return NULL;
+}
+
+/* Called right after a section is initialised. Only tracks sections that live
+ * inside an anonymous JIT alias -- those are the ones sharing pages with Mono's
+ * mixed code+data, which is where the contamination appears. */
+static void ios_cs_track_init( RTL_CRITICAL_SECTION *crit, void *caller )
+{
+    struct ios_jit_alias_probe_params pp;
+    struct ios_cs_slot *sl;
+    const ULONG64 *rx = (const ULONG64 *)crit;
+
+    memset( &pp, 0, sizeof(pp) );
+    pp.size = sizeof(pp); pp.version = 1; pp.addr = (ULONG64)(ULONG_PTR)crit;
+    WINE_UNIX_CALL( unix_ios_jit_alias_probe, &pp );
+    if (!pp.base) return;                      /* ordinary memory -- not our case */
+
+    if (!(sl = ios_cs_slot_for( crit, 1 ))) return;
+    if (sl->deleted) { sl->generation++; sl->deleted = 0; }
+    sl->sem_at_init = (ULONG64)(ULONG_PTR)crit->LockSemaphore;
+    sl->alias_base  = pp.base;
+    sl->reported    = 0;
+
+    if (InterlockedIncrement( &ios_cs_init_logged ) <= 24)
+        ERR( "[cs-init] ml673 crit=%p gen=%u caller=%p alias=%s write_gen=%u | "
+             "fields: %s %s %s %s %s\n",
+             crit, sl->generation, caller, wine_dbgstr_longlong(pp.base), pp.write_gen,
+             wine_dbgstr_longlong(rx[0]), wine_dbgstr_longlong(rx[1]),
+             wine_dbgstr_longlong(rx[2]), wine_dbgstr_longlong(rx[3]),
+             wine_dbgstr_longlong(rx[4]) );
+}
+
+/* Report the FIRST transition of LockSemaphore out of its internal {0,1} state
+ * into something we did not put there. Bounded, once per section. */
+static void ios_cs_check_transition( RTL_CRITICAL_SECTION *crit, const char *where )
+{
+    struct ios_cs_slot *sl = ios_cs_slot_for( crit, 0 );
+    ULONG64 sem;
+    if (!sl || sl->reported) return;
+    sem = (ULONG64)(ULONG_PTR)crit->LockSemaphore;
+    if (sem <= 1 || sem < 0x10000000ull) return;      /* 0/1 internal, small = real handle */
+    sl->reported = 1;
+    if (InterlockedIncrement( &ios_cs_trans_logged ) <= 16)
+        ERR( "[cs-trans] ml673 %s crit=%p gen=%u deleted=%u sem_at_init=%s -> now=%s "
+             "lock=%ld recursion=%ld owner=%04lx\n",
+             where, crit, sl->generation, sl->deleted,
+             wine_dbgstr_longlong(sl->sem_at_init), wine_dbgstr_longlong(sem),
+             (long)crit->LockCount, (long)crit->RecursionCount,
+             HandleToULong(crit->OwningThread) );
+}
+
+
 NTSTATUS WINAPI RtlInitializeCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
     return RtlInitializeCriticalSectionEx( crit, 0, crit_sect_default_flags() );
@@ -217,6 +364,7 @@ NTSTATUS WINAPI RtlInitializeCriticalSectionAndSpinCount( RTL_CRITICAL_SECTION *
  */
 NTSTATUS WINAPI RtlInitializeCriticalSectionEx( RTL_CRITICAL_SECTION *crit, ULONG spincount, ULONG flags )
 {
+    void *ios_init_caller = __builtin_return_address(0);
     if (flags & (RTL_CRITICAL_SECTION_FLAG_DYNAMIC_SPIN|RTL_CRITICAL_SECTION_FLAG_STATIC_INIT))
         FIXME("(%p,%lu,0x%08lx) semi-stub\n", crit, spincount, flags);
 
@@ -249,6 +397,7 @@ NTSTATUS WINAPI RtlInitializeCriticalSectionEx( RTL_CRITICAL_SECTION *crit, ULON
     crit->LockSemaphore  = 0;
     if (NtCurrentTeb()->Peb->NumberOfProcessors <= 1) spincount = 0;
     crit->SpinCount = spincount & ~0x80000000;
+    ios_cs_track_init( crit, ios_init_caller );
     return STATUS_SUCCESS;
 }
 
@@ -270,6 +419,19 @@ ULONG WINAPI RtlSetCriticalSectionSpinCount( RTL_CRITICAL_SECTION *crit, ULONG s
  */
 NTSTATUS WINAPI RtlDeleteCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
+    /* ml672: record deletes so a later use of this address is identifiable as
+     * use-after-delete rather than a blind overwrite. Bounded and address-only
+     * -- enough to correlate against [cs-bad], cheap enough to leave on. */
+    {
+        static LONG del_n;
+        if (InterlockedIncrement( &del_n ) <= 64)
+            ERR( "[cs-life] ml672 delete crit=%p sem=%p lock=%ld\n",
+                 crit, crit->LockSemaphore, (long)crit->LockCount );
+    }
+    {   /* ml673: generation-aware -- makes reuse detectable rather than assumed */
+        struct ios_cs_slot *sl = ios_cs_slot_for( crit, 0 );
+        if (sl) { sl->deleted = 1; sl->reported = 0; }
+    }
     HANDLE sem;
 
     crit->LockCount      = -1;
@@ -291,6 +453,152 @@ NTSTATUS WINAPI RtlDeleteCriticalSection( RTL_CRITICAL_SECTION *crit )
     return STATUS_SUCCESS;
 }
 
+
+
+
+/* ---- ml672: CRITICAL SECTION LIFECYCLE + LockSemaphore CORRUPTION ------
+ *
+ * botd20 died with crit=0x7026864d48 holding LockSemaphore=0x23bbf72000000070
+ * -- low dword a plausible wine handle (0x70), high dword the low half of a
+ * stack address. Both threads agreed on the value, so it is the FIELD that is
+ * wrong, not one thread's read.
+ *
+ * Four candidates, and they need different fixes:
+ *   1. use-after-delete / slot reuse
+ *   2. an overwrite from Mono's mixed code+data allocation (this section lives
+ *      inside a registered anon-RWX region)
+ *   3. RX/RW alias divergence -- the two views of the same physical page
+ *      disagreeing, which would be OUR aliasing broken
+ *   4. a genuine critical-section lifecycle bug
+ *
+ * The alias comparison is what splits (3) from the rest in one shot, and it is
+ * cheap: unix_ios_jit_alias_probe already resolves a guest VA to its RW alias.
+ * If RX and RW disagree on the same bytes, the aliasing is broken; if they
+ * agree, the memory really was overwritten and (3) is out.
+ *
+ * Fires ONCE per bad section and is bounded -- this runs on the lock path, so
+ * it must not become the thing that slows the game down. */
+static LONG ios_cs_bad_reported;
+
+static void ios_cs_report_bad( RTL_CRITICAL_SECTION *crit, const char *where )
+{
+    struct ios_jit_alias_probe_params pp;
+    const ULONG64 *rx = (const ULONG64 *)crit;
+    ULONG64 sem = (ULONG64)(ULONG_PTR)crit->LockSemaphore;
+
+    /* 0 and 1 are the documented in-band values; a real handle is small. */
+    if (sem <= 1 || sem < 0x10000000ull) return;
+    if (InterlockedIncrement( &ios_cs_bad_reported ) > 8) return;
+
+    memset( &pp, 0, sizeof(pp) );
+    pp.size = sizeof(pp); pp.version = 1; pp.addr = (ULONG64)(ULONG_PTR)crit;
+    WINE_UNIX_CALL( unix_ios_jit_alias_probe, &pp );
+
+    ERR( "[cs-bad] ml672 %s crit=%p sem=%s lock=%ld recursion=%ld owner=%04lx debug=%p\n",
+         where, crit, wine_dbgstr_longlong(sem), (long)crit->LockCount,
+         (long)crit->RecursionCount, HandleToULong(crit->OwningThread), crit->DebugInfo );
+    ERR( "[cs-bad] ml672   alias slot=%u base=%s end=%s rw=%s write_gen=%u written=%08x\n",
+         pp.slot, wine_dbgstr_longlong(pp.base), wine_dbgstr_longlong(pp.end),
+         wine_dbgstr_longlong(pp.rw), pp.write_gen, pp.written );
+    ERR( "[cs-bad] ml672   RX view: %s %s %s %s %s\n",
+         wine_dbgstr_longlong(rx[0]), wine_dbgstr_longlong(rx[1]), wine_dbgstr_longlong(rx[2]),
+         wine_dbgstr_longlong(rx[3]), wine_dbgstr_longlong(rx[4]) );
+    if (pp.rw)
+    {
+        const ULONG64 *rw = (const ULONG64 *)(ULONG_PTR)pp.rw;
+        /* ml673: ACTUALLY COMPARE. ml672 printed "ALIAS DIVERGENCE" as fixed
+         * text regardless of the values, so it would have claimed divergence
+         * every time -- useless as a discriminator and actively misleading. */
+        int same = (rw[0]==rx[0] && rw[1]==rx[1] && rw[2]==rx[2] && rw[3]==rx[3] && rw[4]==rx[4]);
+        ERR( "[cs-bad] ml672   RW view: %s %s %s %s %s  <== %s\n",
+             wine_dbgstr_longlong(rw[0]), wine_dbgstr_longlong(rw[1]), wine_dbgstr_longlong(rw[2]),
+             wine_dbgstr_longlong(rw[3]), wine_dbgstr_longlong(rw[4]),
+             same ? "IDENTICAL to RX (no alias divergence)" : "DIFFERS from RX => ALIAS DIVERGENCE" );
+    }
+    else
+        ERR( "[cs-bad] ml672   RW view: (not in any anon-RWX alias -- plain guest memory)\n" );
+}
+
+/* iOS-Madeira ml810: per-thread critical-section acquire/release history.
+ *
+ * PoolThread 1 owns a section (LockCount=7, RecursionCount=1) and then waits
+ * indefinitely on its own private worker event, while six other pool threads
+ * block on that section forever. Nothing so far says WHY it went to sleep still
+ * holding it. The three candidates need different fixes:
+ *
+ *   - the guest genuinely waits inside the locked region (engine behaviour)
+ *   - a RtlLeaveCriticalSection was lost or skipped (our bug)
+ *   - the section bookkeeping was corrupted (different bug again)
+ *
+ * A record of the acquire, its guest caller, and whether a matching leave ever
+ * happened separates them.
+ *
+ * ⛔ THIS IS THE HOTTEST PATH IN THE PROCESS. ml807 instrumented the server's
+ * wait_on/end_wait and wedged startup before FEX even initialised. So: fixed
+ * storage, no allocation, no locks, no stdio, and a bucket per thread id. Two
+ * threads sharing a bucket can interleave and lose a record; they cannot
+ * corrupt anything, because every write is a whole fixed-size slot. */
+#define IOS_CS_BUCKETS 256
+#define IOS_CS_DEPTH   8
+struct ios_cs_rec
+{
+    void         *crit;
+    void         *caller;
+    unsigned int  tid;
+    int           lock_count;
+    int           recursion;
+    unsigned int  seq;
+    unsigned char op;        /* 1 = enter, 2 = leave */
+};
+static struct ios_cs_rec ios_cs_hist[IOS_CS_BUCKETS][IOS_CS_DEPTH];
+static unsigned char ios_cs_next[IOS_CS_BUCKETS];
+static LONG ios_cs_seq;
+
+static void ios_cs_note( RTL_CRITICAL_SECTION *crit, int op, void *caller )
+{
+#ifndef IOS_CS_HISTORY
+    /* ml1117: compiled out by default. Every Enter/Leave paid an
+     * InterlockedIncrement on ONE global counter (ios_cs_seq) plus writes into a
+     * shared table; at the tens of thousands of lock operations per second RDR2
+     * performs across six cores that cache line bounced on every call, and
+     * Enter/Leave were the two hottest guest call sites (ml1112 profile).
+     * Rebuild with -DIOS_CS_HISTORY to get the ml810 acquire/release history. */
+    (void)crit; (void)op; (void)caller;
+    return;
+#else
+    unsigned int tid = GetCurrentThreadId();
+    unsigned int b = tid & (IOS_CS_BUCKETS - 1);
+    unsigned char slot = ios_cs_next[b];
+    struct ios_cs_rec *r = &ios_cs_hist[b][slot & (IOS_CS_DEPTH - 1)];
+
+    r->crit = crit;
+    r->caller = caller;
+    r->tid = tid;
+    r->lock_count = crit->LockCount;
+    r->recursion = crit->RecursionCount;
+    r->seq = (unsigned int)InterlockedIncrement( &ios_cs_seq );
+    r->op = (unsigned char)op;
+    ios_cs_next[b] = (unsigned char)(slot + 1);
+#endif
+}
+
+/* Print one thread's recorded acquires/releases, oldest first. */
+static void ios_cs_dump( unsigned int tid, const char *what )
+{
+    unsigned int b = tid & (IOS_CS_BUCKETS - 1);
+    unsigned int i;
+
+    for (i = 0; i < IOS_CS_DEPTH; i++)
+    {
+        struct ios_cs_rec *r = &ios_cs_hist[b][(ios_cs_next[b] + i) & (IOS_CS_DEPTH - 1)];
+        if (!r->seq) continue;
+        /* The bucket is shared by tid & 0xff, so say whose record this is. */
+        ERR( "[cs-hist] %s bucket=%02x seq=%u tid=%04x %s crit=%p caller=%p lock=%d recursion=%d%s\n",
+             what, b, r->seq, r->tid, r->op == 1 ? "ENTER" : "leave",
+             r->crit, r->caller, r->lock_count, r->recursion,
+             r->tid == tid ? "" : "   (different thread, same bucket)" );
+    }
+}
 
 /******************************************************************************
  *      RtlpWaitForCriticalSection   (NTDLL.@)
@@ -316,6 +624,19 @@ NTSTATUS WINAPI RtlpWaitForCriticalSection( RTL_CRITICAL_SECTION *crit )
 
         timeout = (TRACE_ON(relay) ? 300 : 60);
 
+        /* ml810: whoever owns this has been holding it for a minute. Dump its
+         * acquire/release history and ours -- the owner's last ENTER names the
+         * guest caller that took the lock, and the absence of a matching leave
+         * is what distinguishes a lost release from a deliberate wait inside
+         * the locked region. */
+        {
+            static LONG dumped;
+            if (InterlockedIncrement( &dumped ) <= 8)
+            {
+                ios_cs_dump( HandleToULong(crit->OwningThread), "owner" );
+                ios_cs_dump( GetCurrentThreadId(), "waiter" );
+            }
+        }
         ERR( "section %p %s wait timed out in thread %04lx, blocked by %04lx, retrying (%u sec)\n",
              crit, debugstr_a(crit_section_get_name(crit)), GetCurrentThreadId(), HandleToULong(crit->OwningThread), timeout );
     }
@@ -357,7 +678,11 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
             if (crit->LockCount > 0) break;  /* more than one waiter, don't bother spinning */
             if (crit->LockCount == -1)       /* try again */
             {
-                if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1) goto done;
+                if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
+                {
+                    InterlockedIncrement64( &ios_xp_nt.cs_spin_acquired );   /* ml1131 */
+                    goto done;
+                }
             }
             YieldProcessor();
         }
@@ -374,11 +699,29 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
         }
 
         /* Now wait for it */
-        if ((status = RtlpWaitForCriticalSection( crit ))) RtlRaiseStatus( status );
+        ios_cs_check_transition( crit, "Enter" );
+        {   /* ml1131: time the contended wait */
+            ULONGLONG xp_t0 = ios_xp_ticks();
+            status = RtlpWaitForCriticalSection( crit );
+            ios_xp_cs_waited( crit, xp_t0 );
+        }
+        if (status)
+        {
+            static LONG cs_wait_n;   /* ml671: the other RtlRaiseStatus site */
+            if (InterlockedIncrement( &cs_wait_n ) <= 16)
+                ios_cs_report_bad( crit, "Wait" );
+            ERR( "[cs-raise] ml671 Wait status=%08x crit=%p sem=%p owner=%04lx "
+                     "lock=%ld recursion=%ld caller=%p\n",
+                     (unsigned int)status, crit, crit->LockSemaphore,
+                     HandleToULong(crit->OwningThread), (long)crit->LockCount,
+                     (long)crit->RecursionCount, __builtin_return_address(0) );
+            RtlRaiseStatus( status );
+        }
     }
 done:
     crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
     crit->RecursionCount = 1;
+    ios_cs_note( crit, 1, __builtin_return_address(0) );   /* ml810 */
     return STATUS_SUCCESS;
 }
 
@@ -393,6 +736,7 @@ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
     {
         crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
         crit->RecursionCount = 1;
+        ios_cs_note( crit, 1, __builtin_return_address(0) );   /* ml810 */
         ret = TRUE;
     }
     else if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
@@ -436,10 +780,12 @@ NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
     }
     else
     {
+        ios_cs_note( crit, 2, __builtin_return_address(0) );   /* ml810 */
         crit->OwningThread = 0;
         if (InterlockedDecrement( &crit->LockCount ) >= 0)
         {
             /* someone is waiting */
+            InterlockedIncrement64( &ios_xp_nt.cs_wakes );   /* ml1131 */
             RtlpUnWaitCriticalSection( crit );
         }
     }
@@ -508,6 +854,50 @@ void WINAPI RtlInitializeSRWLock( RTL_SRWLOCK *lock )
  *  nested calls from the same thread. "Upgrading" a shared access lock
  *  to an exclusive access lock also doesn't seem to be supported.
  */
+/* iOS-Madeira ml410 (#66→#60): SRWLOCKs are anonymous — when the chrome_ipc
+ * pump parks forever on a lock's `owners` field there is no owner to read.
+ * Keep a ring of the last 512 acquire/release events {lock, tid, mode} so the
+ * parked waiter can name the holder: the newest unmatched acquire for that
+ * lock address is the thread that never released (or died holding shared —
+ * the #66 crash-orphaned-count theory). Ring writes are two plain stores +
+ * one interlocked increment; no logging on the hot path. */
+struct ios_srw_ring_ent { const void *lock; ULONG tid_mode; };
+static struct ios_srw_ring_ent ios_srw_ring[512];
+static LONG ios_srw_ring_idx;
+static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS" };
+static void ios_srw_note( const void *lock, unsigned int mode )
+{
+    ULONG i = (ULONG)InterlockedIncrement( &ios_srw_ring_idx );
+    ios_srw_ring[i & 511].lock = lock;
+    ios_srw_ring[i & 511].tid_mode =
+        (HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) << 2) | mode;
+}
+
+/* Called from RtlWaitOnAddress when a beacon thread parks on a size-2 wait
+ * (the SRW exclusive path waits on `owners`, size 2, at lock+2). Dump the
+ * lock word (exclusive vs leaked-shared verdict) and the ring history for
+ * this lock (holder's tid). */
+static void ios_srw_dump_park( const void *addr )
+{
+    const struct srw_lock *s = (const struct srw_lock *)((const char *)addr - 2);
+    ULONG i = (ULONG)ios_srw_ring_idx;
+    ULONG n, printed = 0;
+    static LONG dumps;
+
+    if (dumps >= 8 || InterlockedIncrement( &dumps ) > 8) return;
+    ERR( "[srw] parked on lock=%p exclusive_waiters=%04x owners=%u (owners>1 = shared-held/leaked)\n",
+         s, (unsigned short)s->exclusive_waiters, s->owners );
+    for (n = 0; n < 512 && printed < 16; n++)
+    {
+        const struct ios_srw_ring_ent *e = &ios_srw_ring[(i - n) & 511];
+        if (e->lock != (const void *)s) continue;
+        ERR( "[srw]   ring[-%03u] tid=%04x %s\n", n,
+             e->tid_mode >> 2, ios_srw_mode_name[e->tid_mode & 3] );
+        printed++;
+    }
+    if (!printed) ERR( "[srw]   ring has NO events for this lock (acquired before ring wrapped)\n" );
+}
+
 void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
 {
     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
@@ -538,7 +928,11 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
             }
         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
-        if (!wait) return;
+        if (!wait)
+        {
+            ios_srw_note( lock, 0 );
+            return;
+        }
         RtlWaitOnAddress( &u.s->owners, &new.s.owners, sizeof(short), NULL );
     }
 }
@@ -577,7 +971,11 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
             }
         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
-        if (!wait) return;
+        if (!wait)
+        {
+            ios_srw_note( lock, 2 );
+            return;
+        }
         RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
     }
 }
@@ -601,6 +999,7 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
         new.s.exclusive_waiters &= ~1;
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
+    ios_srw_note( lock, 1 );
     if (new.s.exclusive_waiters)
         RtlWakeAddressSingle( &u.s->owners );
     else
@@ -626,6 +1025,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
         --new.s.owners;
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
+    ios_srw_note( lock, 3 );
     if (!new.s.owners)
         RtlWakeAddressSingle( &u.s->owners );
 }
@@ -661,6 +1061,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
         }
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
+    if (ret) ios_srw_note( lock, 0 );
     return ret;
 }
 
@@ -691,6 +1092,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
         }
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
+    if (ret) ios_srw_note( lock, 2 );
     return ret;
 }
 
@@ -834,11 +1236,60 @@ struct futex_queue
 
 static struct futex_queue futex_queues[256];
 
+/* iOS-Madeira ml441 (#74): futex_queues is per-ntdll-COPY .data, and our
+ * pseudo-processes carry multiple ntdll copies (native + EC), so a waker
+ * walking this copy's array never finds a waiter registered through another
+ * copy — the wake dies here and the waiter parks forever (the post-
+ * BrowserReady stall: ml440 proved every >60s parker was an addr=NULL
+ * RtlWaitOnAddress park with zero alerts delivered).  Fix: every copy uses
+ * the ONE table in the unix dylib's .data, fetched once via a private
+ * NtQuerySystemInformation class.  Falls back to the private array only if
+ * the query fails (never expected on iOS builds). */
+static struct futex_queue *ios_shared_queues;
+static const char ios_futex_shared_pe_marker[] __attribute__((used)) = "ios-futex-shared-pe rev=ml441";
+
+static struct futex_queue *ios_get_futex_table(void)
+{
+    void *ptr = NULL;
+    ULONG len;
+
+    if (ios_shared_queues) return ios_shared_queues;
+    if (!NtQuerySystemInformation( (SYSTEM_INFORMATION_CLASS)0xf00d, &ptr, sizeof(ptr), &len ) && ptr)
+        ios_shared_queues = ptr;
+    else
+        ios_shared_queues = futex_queues;
+    return ios_shared_queues;
+}
+
+/* iOS-Madeira ml407 (task #60): the chrome_ipc pump parks in RtlWaitOnAddress
+ * immediately after its master-event wake and is never alerted ([alert-unix]:
+ * one WAIT, no ALERTED, while its sibling server thread cycles normally).
+ * futex_queues is a PER-NTDLL-COPY global and our pseudo-processes each carry
+ * their own ntdll copy (native aarch64 AND EC copies coexist), so a waker
+ * running against a different copy walks a different array and never sees the
+ * waiter.  Record the marked thread's wait address + queue, then log any wake
+ * aimed at that address plus the copy identity (&futex_queues) of both sides:
+ *   wake logged with a DIFFERENT base  => copy-mismatch lost wake (fix: share the queue)
+ *   no wake for the address at all     => the signaller never ran (different bug) */
+static const void *ios_pump_wait_addr;
+static const void *ios_pump_wait_queue;
+
+static void ios_futex_note_wake( const char *how, const void *addr, const void *queue, int found )
+{
+    static LONG n;
+    if (addr != ios_pump_wait_addr || !ios_pump_wait_addr) return;
+    if (n >= 40) return;
+    InterlockedIncrement( &n );
+    ERR( "[futex] WAKE-%s addr=%p queue=%p base=%p found=%d (waiter queue=%p)\n",
+         how, addr, queue, futex_queues, found, ios_pump_wait_queue );
+}
+
 static struct futex_queue *get_futex_queue( const void *addr )
 {
     ULONG_PTR val = (ULONG_PTR)addr;
 
-    return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+    /* ml441: index the SHARED table, not this copy's private array */
+    return &ios_get_futex_table()[(val >> 4) % ARRAY_SIZE(futex_queues)];
 }
 
 static void spin_lock( LONG *lock )
@@ -869,6 +1320,41 @@ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
     return FALSE;
 }
 
+#ifdef __i386__
+/* madeira-bcd woa-recheck (tools/patch-wine-woa-recheck.py): an infinite wait on an address waits in one-second slices
+ * (MADEIRA_WOA_SLICE, which the unix side recognises: unless env.MADEIRA_WOA_RECHECK is 1 it waits the infinite wait the
+ * slice stands for). After each slice the waiter looks at its own entry under the queue's spinlock: removed by a waker
+ * whose alert never came ends the wait with STATUS_SUCCESS (a spurious wake-up, which every caller handles); otherwise it
+ * waits again. */
+#define MADEIRA_WOA_SLICE (-10000001)
+static NTSTATUS madeira_woa_wait( struct futex_queue *queue, struct futex_entry *entry, const void *addr, SIZE_T size )
+{
+    static LONG logged;
+    LARGE_INTEGER slice;
+    unsigned int seconds = 0;
+    BOOL dequeued;
+    NTSTATUS ret;
+
+    slice.QuadPart = MADEIRA_WOA_SLICE;
+    for (;;)
+    {
+        ret = NtWaitForAlertByThreadId( addr, &slice );
+        if (ret != STATUS_TIMEOUT) return ret;
+        seconds++;
+        spin_lock( &queue->lock );
+        dequeued = !entry->addr;
+        spin_unlock( &queue->lock );
+        if (dequeued)
+        {
+            if (InterlockedIncrement( &logged ) <= 32)
+                ERR( "[woa-rescue] tid=%04lx addr=%p size=%Iu after %u s: dequeued, no alert within the slice\n",
+                     (unsigned long)GetCurrentThreadId(), addr, size, seconds );
+            return STATUS_SUCCESS;
+        }
+    }
+}
+#endif
+
 /***********************************************************************
  *           RtlWaitOnAddress   (NTDLL.@)
  */
@@ -880,6 +1366,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     NTSTATUS ret;
 
     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
+    InterlockedIncrement64( &ios_xp_nt.woa_waits );   /* ml1131 */
 
     if (size != 1 && size != 2 && size != 4 && size != 8)
         return STATUS_INVALID_PARAMETER;
@@ -903,7 +1390,37 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
 
     spin_unlock( &queue->lock );
 
-    ret = NtWaitForAlertByThreadId( NULL, timeout );
+    if (NtCurrentTeb()->Instrumentation[10] == (void *)(ULONG_PTR)0x504d5550)
+    {
+        static LONG n;
+        ios_pump_wait_addr = addr;
+        ios_pump_wait_queue = queue;
+        if (n < 40) { InterlockedIncrement( &n );
+            ERR( "[futex] WAIT tid=%04x addr=%p size=%Iu queue=%p base=%p timeout=%s\n",
+                 (int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, addr, size, queue,
+                 futex_queues, timeout ? "fin" : "INF" ); }
+        /* ml410: a size-2 wait from a beacon is the SRW exclusive path parked
+         * on `owners` — dump the lock word + acquire/release ring history so
+         * the holder that never releases is NAMED (see ios_srw_dump_park). */
+        if (size == 2 && !timeout) ios_srw_dump_park( addr );
+    }
+
+    /* ml441: pass the real address — the unix layer ignores it functionally
+     * but the [waiters] registry (ml440) records it, so long parks are now
+     * attributable to a named lock word. */
+#ifdef __i386__
+    if (!timeout) ret = madeira_woa_wait( queue, &entry, addr, size );   /* madeira-bcd woa-recheck */
+    else
+#endif
+    ret = NtWaitForAlertByThreadId( addr, timeout );
+
+    if (NtCurrentTeb()->Instrumentation[10] == (void *)(ULONG_PTR)0x504d5550)
+    {
+        static LONG n;
+        if (n < 40) { InterlockedIncrement( &n );
+            ERR( "[futex] WAIT tid=%04x addr=%p -> %lx\n",
+                 (int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, addr, ret ); }
+    }
 
     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
     if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
@@ -930,6 +1447,8 @@ void WINAPI RtlWakeAddressAll( const void *addr )
     unsigned int count = 0;
     HANDLE tids[256];
     DWORD tid;
+
+    InterlockedIncrement64( &ios_xp_nt.woa_wake_all );   /* ml1131 */
 
     TRACE("%p\n", addr);
 
@@ -959,6 +1478,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
     /* Try not to make a system call while holding a spinlock (even if that can be responsible for spurious wake
      * up scenario). */
     spin_unlock( &queue->lock );
+    ios_futex_note_wake( "all", addr, queue, count );
     if (count)
         NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
 }
@@ -971,6 +1491,8 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
     struct futex_queue *queue = get_futex_queue( addr );
     struct futex_entry *entry;
     DWORD tid = 0;
+
+    InterlockedIncrement64( &ios_xp_nt.woa_wake_single );   /* ml1131 */
 
     TRACE("%p\n", addr);
 
@@ -999,6 +1521,7 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
     }
 
     spin_unlock( &queue->lock );
+    ios_futex_note_wake( "single", addr, queue, tid != 0 );
 
     if (tid) NtAlertThreadByThreadId( (HANDLE)(DWORD_PTR)tid );
 }

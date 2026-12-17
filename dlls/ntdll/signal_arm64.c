@@ -106,6 +106,77 @@ __ASM_GLOBAL_FUNC( RtlCaptureContext,
                     "ret" )
 
 
+/* iOS: pool→PE reverse-translate hook, aarch64 counterpart of the one in
+ * signal_arm64ec.c. Native ARM64 PE code executes from JIT-pool aliases,
+ * but function tables are registered at PE VAs — an unwind walk over pool
+ * PCs finds no tables, the leaf-frame fallback (pc = lr) cycles forever,
+ * and SEH handlers are never found (observed: combase RPCSS_CALL raise
+ * spinning in RtlLookupFunctionEntry's loader-CS per step, wedging
+ * explorer at CoRegisterClassObject). Unix-side loader_ios.c fills the
+ * pointer at ntdll load; NULL → identity. */
+#ifndef __arm64ec__
+void *p_ios_jit_reverse_translate_addr = NULL;
+
+void *__attribute__((naked)) xlate_ios_jit_rev( void *ptr )
+{
+    asm( ".seh_proc xlate_ios_jit_rev\n\t"
+         ".seh_endprologue\n\t"
+         "cbz x0, 1f\n\t"                                 /* NULL → return NULL */
+         "adrp x16, p_ios_jit_reverse_translate_addr\n\t"
+         "ldr x16, [x16, #:lo12:p_ios_jit_reverse_translate_addr]\n\t"
+         "cbz x16, 1f\n\t"                                /* fn-ptr unset → identity */
+         "br x16\n"                                       /* tail-call unix fn */
+         "1: ret\n\t"
+         ".seh_endproc" );
+}
+#else
+extern void *xlate_ios_jit_rev( void *ptr );
+#endif
+
+/* iOS-Madeira: UNWIND WALKS THAT CANNOT PROGRESS. The handler search
+ * and RtlUnwindEx stop only at a NULL or invalid frame or the stack base. A
+ * step that leaves both Pc and Sp where they were (a leaf fallback whose Lr
+ * is its own Pc, typically code outside every image) produces the same step
+ * forever. On device a WoW64 process's network thread spent the whole
+ * session at ~70% of a core in virtual_unwind -> RtlLookupFunctionEntry with
+ * a constant stack pointer, and the program above it made no progress. Three
+ * identical steps in a row end the walk; the handler search then reports the
+ * exception as unhandled. MADEIRA_UNWIND_GUARD=0 keeps walking (read only
+ * once a stall is seen, so the ordinary exception path never touches the
+ * environment).  Only threads of a WoW64 process (WowTebOffset set) are
+ * guarded; any other native ARM64 thread walks exactly as upstream. */
+struct ios_unwind_progress { ULONG64 pc, sp; int repeats; };
+
+static BOOL ios_unwind_stalled( struct ios_unwind_progress *p, const CONTEXT *context,
+                                const EXCEPTION_RECORD *rec, const char *walk )
+{
+    static int enabled = -1;
+    static LONG reported;
+
+    if (!NtCurrentTeb()->WowTebOffset) return FALSE;
+    if (context->Pc != p->pc || context->Sp != p->sp)
+    {
+        p->pc = context->Pc;
+        p->sp = context->Sp;
+        p->repeats = 0;
+        return FALSE;
+    }
+    if (++p->repeats < 3) return FALSE;
+    if (enabled < 0)
+    {
+        UNICODE_STRING nm, val;
+        WCHAR buf[8];
+        RtlInitUnicodeString( &nm, L"MADEIRA_UNWIND_GUARD" );
+        val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+        enabled = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length && buf[0] == '0');
+    }
+    if (!enabled) return FALSE;
+    if (InterlockedIncrement( &reported ) <= 16)
+        ERR( "[unwind-stall] %s code=%08lx pc=%I64x lr=%I64x sp=%I64x fp=%I64x: no progress, walk stopped\n",
+             walk, rec ? (ULONG)rec->ExceptionCode : 0, context->Pc, context->Lr, context->Sp, context->Fp );
+    return TRUE;
+}
+
 /**********************************************************************
  *           virtual_unwind
  */
@@ -114,6 +185,11 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEX
     DISPATCHER_CONTEXT_NONVOLREG_ARM64 *nonvol_regs;
     DWORD64 pc = context->Pc;
     int i;
+
+    /* iOS: pc is a JIT-pool VA when captured from executing code; the
+     * function tables live at PE VAs. Reverse-translate so the walk runs
+     * in PE space (identity for non-pool addresses / pre-init). */
+    pc = (DWORD64)xlate_ios_jit_rev( (void *)pc );
 
     dispatch->ScopeIndex = 0;
     dispatch->ControlPc  = pc;
@@ -224,6 +300,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     NTSTATUS status;
     ULONG_PTR frame;
     DWORD res;
+    struct ios_unwind_progress progress = { 0 };
 
     context = *orig_context;
     dispatch.TargetPc      = 0;
@@ -235,6 +312,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     {
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context );
         if (status != STATUS_SUCCESS) return status;
+        if (ios_unwind_stalled( &progress, &context, rec, "dispatch" )) break;
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
@@ -477,6 +555,7 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     NTSTATUS status;
     ULONG_PTR frame;
     DWORD i, res;
+    struct ios_unwind_progress progress = { 0 };
 
     RtlCaptureContext( context );
     new_context = *context;
@@ -509,6 +588,8 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     {
         status = virtual_unwind( UNW_FLAG_UHANDLER, &dispatch, &new_context );
         if (status != STATUS_SUCCESS) raise_status( status, rec );
+        if (ios_unwind_stalled( &progress, &new_context, rec, "unwind" ))
+            raise_status( STATUS_INVALID_DISPOSITION, rec );
 
     unwind_done:
         if (!dispatch.EstablisherFrame) break;
@@ -691,7 +772,7 @@ ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
 
     for (i = 0; i < count; i++)
     {
-        pc = context.Pc;
+        pc = (ULONG_PTR)xlate_ios_jit_rev( (void *)context.Pc );
         if (context.ContextFlags & CONTEXT_UNWOUND_TO_CALL) pc -= 4;
         func = RtlLookupFunctionEntry( pc, &base, &table );
         if (RtlVirtualUnwind2( UNW_FLAG_NHANDLER, base, pc, func, &context, NULL,

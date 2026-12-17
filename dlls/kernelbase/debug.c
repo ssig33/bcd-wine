@@ -46,6 +46,45 @@ typedef INT (WINAPI *MessageBoxW_funcptr)(HWND,LPCWSTR,LPCWSTR,UINT);
 
 static PTOP_LEVEL_EXCEPTION_FILTER top_filter;
 
+/* madeira-bcd: [veh] add (tools/patch-wine-veh-add-log.py, round 624, agent A S13: osu! SV6C4C, Deadpool, Diablo II): which of the
+ * program's own modules registers an exception handler, so a log can say whose handler took an exception. Windows' and Wine's own files
+ * (a path under \windows\) are left out; a handler in no module (JIT code) says so. 16 lines a process at most; log only. */
+static BOOL bcd_veh_system_path( const UNICODE_STRING *path )
+{
+    static const WCHAR win[] = L"\\windows\\";
+    unsigned int i, j, n = path->Buffer ? path->Length / sizeof(WCHAR) : 0;
+
+    for (i = 0; i + 9 <= n; i++)
+    {
+        for (j = 0; j < 9; j++)
+        {
+            WCHAR c = path->Buffer[i + j];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != win[j]) break;
+        }
+        if (j == 9) return TRUE;
+    }
+    return FALSE;
+}
+
+static void bcd_veh_log_owner( const char *what, ULONG first, const void *func )
+{
+    static LONG told;
+    LDR_DATA_TABLE_ENTRY *mod;
+
+    if (!func || told >= 16) return;
+    if (LdrFindEntryForAddress( func, &mod ))
+    {
+        if (InterlockedIncrement( &told ) <= 16)
+            ERR( "[veh] add %s first=%u handler=%p in no module (generated code)\n", what, (unsigned int)first, func );
+        return;
+    }
+    if (bcd_veh_system_path( &mod->FullDllName )) return;
+    if (InterlockedIncrement( &told ) > 16) return;
+    ERR( "[veh] add %s first=%u handler=%p = %s+%#lx\n", what, (unsigned int)first, func, debugstr_w( mod->BaseDllName.Buffer ),
+         (unsigned long)((const char *)func - (const char *)mod->DllBase) );
+}
+
 void *dummy = RtlUnwind;  /* force importing RtlUnwind from ntdll */
 
 /***********************************************************************
@@ -381,6 +420,7 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record, 
 LPTOP_LEVEL_EXCEPTION_FILTER WINAPI DECLSPEC_HOTPATCH SetUnhandledExceptionFilter(
     LPTOP_LEVEL_EXCEPTION_FILTER filter )
 {
+    bcd_veh_log_owner( "unhandled-filter", 0, filter );   /* madeira-bcd: [veh] add */
     return InterlockedExchangePointer( (void **)&top_filter, filter );
 }
 
