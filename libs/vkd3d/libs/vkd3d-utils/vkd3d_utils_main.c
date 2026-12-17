@@ -483,8 +483,9 @@ static int madeira_hlsl_sm1_texld_fallback(struct vkd3d_shader_compile_info *com
         return ret;
     error_code = profile[5] == '4' ? "E7008" : "E7002";
     diagnostic = profile[5] == '4'
-            ? "E7008: Invalid source parameter count 2 for instruction \"texld\" (0x11c); expected 1." : error_code;
-    if (!strstr(*messages, diagnostic) || !strstr(*messages, "\"texld\""))
+            ? "E7008: Invalid source parameter count 2 for instruction \"texld\" (" : error_code;
+    if (!strstr(*messages, diagnostic) || !strstr(*messages, "\"texld\"") ||
+            (profile[5] == '4' && !strstr(*messages, "); expected 1.")))
         return ret;
 
     hlsl_info->profile = "ps_2_0";
