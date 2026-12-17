@@ -474,6 +474,13 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
         status = NtQueryInformationToken( handle, class, &buffer, sizeof(buffer), &ret_size );
         if (status) return status;
         sid = owner->Owner;
+        if (!sid)   /* madeira-bcd: NULL SID (tools/patch-wine-wow64-token-null-sid.py; round 624, Garry's Mod): TokenAppContainerSid of a token that is not an AppContainer's */
+        {
+            if (len >= sizeof(*owner32)) owner32->Owner = 0;
+            else status = STATUS_BUFFER_TOO_SMALL;
+            if (retlen) *retlen = sizeof(*owner32);
+            return status;
+        }
         sid_len = offsetof( SID, SubAuthority[sid->SubAuthorityCount] );
         if (len >= sizeof(*owner32) + sid_len)
         {
