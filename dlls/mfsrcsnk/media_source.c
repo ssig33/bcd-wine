@@ -16,6 +16,12 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+/*
+ * Modified by BCD, 2026-10-22 (tools/patch-wine-mfasfsrcsnk-winedmo.py): the ASF byte stream handler
+ * uses the winedmo demuxer unless the registry says otherwise, and logs which handler it chose.
+ * Everything else in this file is as Wine's; this file stays under the license above.
+ */
+
 #include "ntstatus.h"
 #include "mfsrcsnk_private.h"
 
@@ -1771,7 +1777,7 @@ static HRESULT media_source_async_create(struct media_source *source, IMFAsyncRe
     if ((status = winedmo_demuxer_create(source->url, &source->winedmo_stream, source->file_size, &source->duration,
             &stream_count, source->mime_type, &source->winedmo_demuxer)))
     {
-        WARN("Failed to create demuxer, status %#lx\n", status);
+        ERR("[mfasfsrcsnk] madeira-bcd: failed to create the demuxer, status %#lx\n", status);
         hr = HRESULT_FROM_NT(status);
         goto done;
     }
@@ -2035,15 +2041,21 @@ static BOOL use_gst_byte_stream_handler(void)
                        RRF_RT_REG_DWORD, NULL, &result, &size ))
         return !result;
 
-    return TRUE;
+    return FALSE;
 }
+
+static const char madeira_asf_marker[] __attribute__((used)) = "mfasfsrcsnk-winedmo-v1 madeira-bcd";
 
 static HRESULT WINAPI asf_byte_stream_plugin_factory_CreateInstance(IClassFactory *iface,
         IUnknown *outer, REFIID riid, void **out)
 {
     NTSTATUS status;
 
-    if ((status = winedmo_demuxer_check("video/x-ms-asf")) || use_gst_byte_stream_handler())
+    status = winedmo_demuxer_check("video/x-ms-asf");
+    ERR("[mfasfsrcsnk] madeira-bcd: demuxer check status %#lx, generic handler wanted %d -> %s\n", status,
+        use_gst_byte_stream_handler(),
+        (status || use_gst_byte_stream_handler()) ? "generic (GStreamer) byte stream handler" : "winedmo (FFmpeg) ASF source");
+    if (status || use_gst_byte_stream_handler())
     {
         static const GUID CLSID_GStreamerByteStreamHandler = {0x317df618,0x5e5a,0x468a,{0x9f,0x15,0xd8,0x27,0xa9,0xa0,0x81,0x62}};
         if (status) WARN("Unsupported demuxer, status %#lx.\n", status);
