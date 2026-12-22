@@ -831,6 +831,21 @@ struct srw_lock
 };
 C_ASSERT( sizeof(struct srw_lock) == 4 );
 
+/* madeira-bcd ntdll-sync (tools/patch-wine-ntdll-sync.py): bit 15 of
+ * exclusive_waiters says shared waiters may be parked on the whole word. A
+ * shared acquirer sets it in the compare-exchange that decides to wait; the
+ * exclusive release that leaves no exclusive owner or waiter clears it in its
+ * own compare-exchange and wakes them. So a release wakes only when its word
+ * says somebody waits. The flag is set only while the rest of
+ * exclusive_waiters is non-zero, so "!exclusive_waiters" keeps its meaning. */
+#define MADEIRA_SRW_SHARED_PARKED 0x8000
+#define MADEIRA_SRW_EXCLUSIVE     0x7fff   /* held bit and exclusive waiter count */
+
+/* Read by the x64 bodies (sync_x64.c) from the image's .data, written by the
+ * unix loader for env.MADEIRA_NTDLL_SYNC = native; native code never reads it. */
+LONG madeira_sync_x64_off = 0;
+static const char madeira_ntdll_sync_marker[] __attribute__((used)) = "madeira-ntdll-sync v1";
+
 /***********************************************************************
  *              RtlInitializeSRWLock (NTDLL.@)
  *
@@ -867,10 +882,10 @@ static LONG ios_srw_ring_idx;
 static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS" };
 static void ios_srw_note( const void *lock, unsigned int mode )
 {
-    ULONG i = (ULONG)InterlockedIncrement( &ios_srw_ring_idx );
-    ios_srw_ring[i & 511].lock = lock;
-    ios_srw_ring[i & 511].tid_mode =
-        (HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) << 2) | mode;
+    /* madeira-bcd ntdll-sync: no ring. Every lock operation of every thread
+     * incremented one shared index and wrote a shared table; its only reader
+     * is the PUMP-beacon park dump below. */
+    (void)lock; (void)mode;
 }
 
 /* Called from RtlWaitOnAddress when a beacon thread parks on a size-2 wait
@@ -967,6 +982,9 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
             }
             else
             {
+                /* madeira-bcd ntdll-sync: say so before parking, so the release
+                 * that ends the exclusive phase wakes us */
+                new.s.exclusive_waiters = (short)((USHORT)old.s.exclusive_waiters | MADEIRA_SRW_SHARED_PARKED);
                 wait = TRUE;
             }
         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
@@ -997,12 +1015,15 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
 
         new.s.owners = 0;
         new.s.exclusive_waiters &= ~1;
+        /* madeira-bcd ntdll-sync: the last exclusive one out also clears the
+         * parked flag, and wakes those shared waiters below */
+        if (!(new.s.exclusive_waiters & MADEIRA_SRW_EXCLUSIVE)) new.s.exclusive_waiters = 0;
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 1 );
     if (new.s.exclusive_waiters)
         RtlWakeAddressSingle( &u.s->owners );
-    else
+    else if (old.s.exclusive_waiters & MADEIRA_SRW_SHARED_PARKED)
         RtlWakeAddressAll( u.s );
 }
 
@@ -1026,7 +1047,8 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 3 );
-    if (!new.s.owners)
+    /* madeira-bcd ntdll-sync: only an exclusive waiter waits for the last owner */
+    if (!new.s.owners && (new.s.exclusive_waiters & MADEIRA_SRW_EXCLUSIVE))
         RtlWakeAddressSingle( &u.s->owners );
 }
 

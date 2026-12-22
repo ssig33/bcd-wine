@@ -71,7 +71,8 @@ SOURCES = \
 	unix/virtual.c \
 	unwind.c \
 	version.c \
-	wcstring.c
+	wcstring.c \
+	sync_x64.c
 
 EXTRA_OBJS = unix/version.o
 

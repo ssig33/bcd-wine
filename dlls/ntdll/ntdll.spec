@@ -1781,6 +1781,8 @@
 @ extern -private ios_teb_tsd_offset
 # ml1131: [xp-api] probe counters (sync.c), read by ntdll-unix
 @ extern -private ios_xp_nt
+# madeira-bcd ntdll-sync: sync_x64.c's switch, set by ntdll-unix
+@ extern -private -arch=arm64ec madeira_sync_x64_off
 @ extern -private ios_fex_arena_base
 @ extern -private ios_fex_arena_end
 @ extern -private __wine_unixlib_handle
