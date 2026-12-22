@@ -1,0 +1,16 @@
+[binaries]
+c = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-clang'
+cpp = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-clang++'
+ar = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-ar'
+strip = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-strip'
+windres = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-windres'
+dlltool = '/Users/ssig33/src/github.com/ssig33/bcd-games/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-dlltool'
+
+[properties]
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86'
+cpu = 'i686'
+endian = 'little'
