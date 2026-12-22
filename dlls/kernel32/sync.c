@@ -42,7 +42,33 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
+#if defined(__aarch64__) || defined(__arm64ec__)
+/* madeira-bcd kernel32 usd-direct (build 663; tools/patch-wine-kernel32-usd-direct.py): on iOS nothing can be mapped at 0x7ffe0000, so
+ * every tick-count read there took a fault that BCD answered from the real page (about 20,000 a second in RDR2). BCD says once
+ * per process where that page is (private class 1011); the same bytes are read from there. A failed question keeps 0x7ffe0000. */
+static const struct _KUSER_SHARED_DATA *bcd_usd;
+
+static const struct _KUSER_SHARED_DATA *bcd_user_shared_data(void)
+{
+    const struct _KUSER_SHARED_DATA *usd = __atomic_load_n( &bcd_usd, __ATOMIC_RELAXED );
+
+    if (!usd)
+    {
+        ULONG_PTR real = 0;
+
+        if (NtQueryInformationProcess( GetCurrentProcess(), (PROCESSINFOCLASS)1011, &real, sizeof(real), NULL ))
+            real = 0x7ffe0000;   /* not BCD's answer: the old address, for good */
+        else if (!real)
+            return (const struct _KUSER_SHARED_DATA *)0x7ffe0000;   /* not known yet: asked again next time */
+        usd = (const struct _KUSER_SHARED_DATA *)real;
+        __atomic_store_n( &bcd_usd, usd, __ATOMIC_RELAXED );
+    }
+    return usd;
+}
+#define user_shared_data (bcd_user_shared_data())
+#else
 static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
+#endif
 
 
 static void get_create_object_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nameW,
