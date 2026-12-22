@@ -1831,8 +1831,13 @@ NTSTATUS SYSCALL_API NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_
 
 NTSTATUS SYSCALL_API NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    ARM64_NT_CONTEXT arm_ctx = { .ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags ) };
+    ARM64_NT_CONTEXT arm_ctx = { 0 };
     NTSTATUS status;
+
+    /* Modified by BCD 2026-12-22. A NULL-class CONTEXT gets STATUS_ACCESS_VIOLATION, as Windows answers,
+     * instead of a fault in this wrapper (Tony Hawk's Pro Skater 1+2 calls GetThreadContext(handle, NULL)). */
+    if ((ULONG_PTR)context < 0x10000) return STATUS_ACCESS_VIOLATION;
+    arm_ctx.ContextFlags = ctx_flags_x64_to_arm( context->ContextFlags );
 
     if ((context->ContextFlags & CONTEXT_AMD64_XSTATE) == CONTEXT_AMD64_XSTATE)
     {
@@ -2341,6 +2346,8 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
     ARM64_NT_CONTEXT arm_ctx;
     NTSTATUS status;
 
+    /* Modified by BCD 2026-12-22. A NULL-class CONTEXT gets STATUS_ACCESS_VIOLATION, as in NtGetContextThread. */
+    if ((ULONG_PTR)context < 0x10000) return STATUS_ACCESS_VIOLATION;
     if ((status = context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context ))) return status;
     return syscall_NtSetContextThread( handle, &arm_ctx );
 }
