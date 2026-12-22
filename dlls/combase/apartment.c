@@ -23,6 +23,12 @@
  *
  */
 
+/*
+ * Modified by BCD, 2026-11-11 (tools/patch-wine-combase-implicit-mta.py): a thread with no COM state uses an MTA that is
+ * created on first need when no thread of the process made one (apartment_get_current_or_mta). Everything else in this file
+ * is as Wine's; this file stays under the license above.
+ */
+
 #include <stdarg.h>
 #include <assert.h>
 
@@ -618,6 +624,25 @@ struct apartment * apartment_get_mta(void)
     return apt;
 }
 
+static const char madeira_implicit_mta_tag[] __attribute__((used)) = "combase-implicit-mta-v1 madeira-bcd";
+
+/* Modified by BCD: a thread that never initialised COM, in a process where no thread made an MTA, got CO_E_NOTINITIALIZED
+ * from every COM call that accepts an implicit MTA (Unreal Engine 5's FAsyncLoadingThread creating the audio device enumerator:
+ * the game does not check the result). The process's MTA is created here, the way CoIncrementMTAUsage does, with a usage
+ * cookie that is never released; nothing is attached to the calling thread. */
+static struct apartment *madeira_implicit_mta(void)
+{
+    CO_MTA_USAGE_COOKIE cookie;
+    static LONG logged;
+
+    if (FAILED(apartment_increment_mta_usage(&cookie)))
+        return NULL;
+    if (!InterlockedExchange(&logged, 1))
+        ERR("[com-mta] no thread of this process made an MTA: created it for thread %04lx (%s)\n",
+            GetCurrentThreadId(), madeira_implicit_mta_tag);
+    return apartment_get_mta();
+}
+
 /* Return the current apartment if it exists, or, failing that, the MTA. Caller
  * must free the returned apartment in either case. */
 struct apartment * apartment_get_current_or_mta(void)
@@ -628,7 +653,9 @@ struct apartment * apartment_get_current_or_mta(void)
         apartment_addref(apt);
         return apt;
     }
-    return apartment_get_mta();
+    if ((apt = apartment_get_mta()))
+        return apt;
+    return madeira_implicit_mta();
 }
 
 /* The given OXID must be local to this process */
