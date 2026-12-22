@@ -48,4 +48,5 @@ SOURCES = \
 	thread.c \
 	time.c \
 	undname.c \
-	wcs.c
+	wcs.c \
+	x64math.c
