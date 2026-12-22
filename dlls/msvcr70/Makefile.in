@@ -3,7 +3,8 @@ MODULE    = msvcr70.dll
 IMPORTLIB = msvcr70
 IMPORTS   = $(MUSL_PE_LIBS) ntdll
 DELAYIMPORTS = advapi32 user32
-ENABLE_ARCHS = i386
+# Modified by BCD on 2026-12-16 for arm64ec.
+ENABLE_ARCHS = i386 arm64ec
 PARENTSRC = ../msvcrt
 
 SOURCES = \

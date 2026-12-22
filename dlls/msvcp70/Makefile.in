@@ -1,7 +1,8 @@
 MODULE = msvcp70.dll
 IMPORTS = msvcr70
 EXTRADEFS = -D_MSVCP_VER=70
-ENABLE_ARCHS = i386
+# Modified by BCD on 2026-12-16 for arm64ec.
+ENABLE_ARCHS = i386 arm64ec
 PARENTSRC = ../msvcp90
 
 SOURCES = \

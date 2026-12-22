@@ -1,7 +1,8 @@
 MODULE    = iexplore.exe
 IMPORTS   = ieframe
 DELAYIMPORTS = advpack version user32
-ENABLE_ARCHS = i386 x86_64 arm64ec
+# Modified by BCD on 2026-12-16 for aarch64.
+ENABLE_ARCHS = i386 x86_64 arm64ec aarch64
 
 EXTRADLLFLAGS = -mwindows -municode -Wl,--large-address-aware
 

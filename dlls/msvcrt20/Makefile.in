@@ -1,6 +1,7 @@
 MODULE    = msvcrt20.dll
 IMPORTS   = msvcrt
-ENABLE_ARCHS = i386
+# Modified by BCD on 2026-12-16 for arm64ec.
+ENABLE_ARCHS = i386 arm64ec
 
 SOURCES = \
 	msvcrt20.c
