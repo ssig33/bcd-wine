@@ -121,3 +121,71 @@ as Apple's Metal Shader Converter) subject to LGPL-2.1 section 6; see the
 Madeira repository's `docs/LICENSING.md`.
 
 Changed by BCD on 2026-10-18: a contributor's GitHub handle above is shown as the contributor's current one (thebcd69), at the contributor's request.
+
+## Changes from BCD's build-time scripts
+
+BCD 0.1.1023 (https://github.com/ssig33/bcd-games, commit `d1415bbc`) changed this tree at build time with scripts in its
+`tools/`. Each of those changes is a commit here whose message ends with `Origin: tools/<script> of BCD 0.1.1023`. Under
+each script are its commits and its header as it stood in BCD 0.1.1023. A script without a header carried none; that
+repository's `LICENSE`, `LICENSE-EXCEPTION.md` and `LICENSE-BCD.md` apply to it. Third-party portions are also listed in
+that repository's `THIRD-PARTY-NOTICES.md`.
+
+- `patch-wine-combase-implicit-mta.py`: `665e5cf118` (`bcd/wine12-pe-combase-implicit-mta`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-dcomp-null.py`: `0a074e199c` (`bcd/wine12-pe-dcomp-null`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-explorer-desktop-drag.py`: `7a43e23b76` (`bcd/wine12-pe-explorer-desktop-drag`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-kernel32-usd-direct.py`: `f2a34b3fac` (`bcd/wine12-pe-kernel32-usd-direct`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-kernelbase-fibertrace.py`: `1e9807ae5d` (`bcd/wine12-pe-kernelbase-fibertrace`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-mfasfsrcsnk-winedmo.py`: `a541a9dbc0` (`bcd/wine12-pe-mfasfsrcsnk-winedmo`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-ntdll-sync.py`: `f2d644f2f2` (`bcd/wine12-pe-ntdll-sync`)
+- `patch-wine-ntdll-xsec.py`: `5718a208b8` (`bcd/wine12-pe-ntdll-xsec`)
+
+  > SPDX-License-Identifier: GPL-3.0-or-later
+  > Copyright 2026 mckenna654 (the C code that this script writes into Wine: thebcd69/bcd-wine#1 and thebcd69/bcd-games#4, signed off,
+  > LGPL-2.1-or-later; used under the ordinary GPL as LGPL-2.1 section 3 permits, like the rest of the Wine copy)
+  > Copyright 2026 thebcd69 (BCD) (this script and the changes to that C code)
+  > Modified by BCD (thebcd69), 2026-10-24: ported behind the opt-in ntdll-xsec.dll variant (anchored edits, executable regions only, marker, verify).
+  > Not BCD Material: LICENSE-BCD.md section 1 keeps the other author's header and licence on a file that mixes in their text.
+
+- `patch-wine-shell32-navpane-null.py`: `85fb101ea6` (`bcd/wine12-pe-shell32-navpane-null`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
+- `patch-wine-ucrtbase-x64-math.py`: `123eac517d` (`bcd/wine12-pe-ucrtbase-x64-math`)
+- `patch-wine-zero-mitigation-diag.py`: `4bdf1ef718` (`bcd/wine12-pe-zero-mitigation-diag`)
+
+  > SPDX-License-Identifier: GPL-3.0-only
+  > Copyright 2026 thebcd69 (BCD)
+  > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+
