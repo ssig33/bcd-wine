@@ -722,6 +722,7 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
     ULONG_PTR debug_port;
     BOOL nested;
 
+    madeira_fibertrace_dump( rec, epointers->ContextRecord );   /* madeira-bcd fiber trace */
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
     {
         switch (rec->ExceptionInformation[0])

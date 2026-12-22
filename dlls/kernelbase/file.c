@@ -3410,6 +3410,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResult( HANDLE file, LPOVERLAPPED ove
         status = overlapped->Internal;
     }
 
+    madeira_fibertrace_io( 5, 1 );   /* madeira-bcd fiber trace */
     *result = overlapped->InternalHigh;
     SetLastError( RtlNtStatusToDosError( status ));
     return !status || status == STATUS_PENDING;
@@ -3455,6 +3456,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResultEx( HANDLE file, OVERLAPPED *ov
         SetLastError( ERROR_IO_INCOMPLETE );
         return FALSE;
     }
+    madeira_fibertrace_io( 5, 1 );   /* madeira-bcd fiber trace */
     *result = overlapped->InternalHigh;
     SetLastError( RtlNtStatusToDosError( status ));
     return !status || status == STATUS_PENDING;
@@ -3679,6 +3681,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadFile( HANDLE file, LPVOID buffer, DWORD count,
     io_status->Status = STATUS_PENDING;
 
     status = NtReadFile( file, event, NULL, cvalue, io_status, buffer, count, poffset, NULL);
+    if (overlapped)   /* madeira-bcd fiber trace */
+        madeira_fibertrace_io( status == STATUS_PENDING ? 1 : (status && status != STATUS_END_OF_FILE) ? 2 : 0, 1 );
 
     if (status == STATUS_PENDING && !overlapped)
     {
@@ -3730,6 +3734,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadFileEx( HANDLE file, LPVOID buffer, DWORD coun
     io->Information = 0;
 
     status = NtReadFile( file, NULL, read_write_apc, completion, io, buffer, count, &offset, NULL);
+    madeira_fibertrace_io( 3, 1 );   /* madeira-bcd fiber trace */
     if (status == STATUS_PENDING) return TRUE;
     return set_ntstatus( status );
 }

@@ -1263,6 +1263,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetQueuedCompletionStatus( HANDLE port, LPDWORD co
                                    get_nt_timeout( &wait_time, timeout ) );
     if (status == STATUS_SUCCESS)
     {
+        madeira_fibertrace_io( 4, 1 );   /* madeira-bcd fiber trace */
         *count = iosb.Information;
         if (iosb.Status >= 0) return TRUE;
         SetLastError( RtlNtStatusToDosError(iosb.Status) );
@@ -1289,7 +1290,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetQueuedCompletionStatusEx( HANDLE port, OVERLAPP
 
     ret = NtRemoveIoCompletionEx( port, (FILE_IO_COMPLETION_INFORMATION *)entries, count,
                                   written, get_nt_timeout( &time, timeout ), alertable );
-    if (ret == STATUS_SUCCESS) return TRUE;
+    if (ret == STATUS_SUCCESS)   /* madeira-bcd fiber trace */
+    {
+        madeira_fibertrace_io( 4, written ? (LONG)*written : 0 );
+        return TRUE;
+    }
     else if (ret == STATUS_TIMEOUT)   SetLastError( WAIT_TIMEOUT );
     else if (ret == STATUS_USER_APC)  SetLastError( WAIT_IO_COMPLETION );
     else if (ret == STATUS_ABANDONED) SetLastError( ERROR_ABANDONED_WAIT_0 );

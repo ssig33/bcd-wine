@@ -38,6 +38,9 @@ extern void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params );
 extern void init_locale( HMODULE module );
 extern void init_console(void);
 extern BOOL is_console_handle( HANDLE );
+/* madeira-bcd fiber trace (thread.c; tools/patch-wine-kernelbase-fibertrace.py) */
+extern void madeira_fibertrace_dump( const EXCEPTION_RECORD *rec, const CONTEXT *ctx );
+extern void madeira_fibertrace_io( int what, LONG count );
 
 extern const WCHAR windows_dir[];
 extern const WCHAR system_dir[];
