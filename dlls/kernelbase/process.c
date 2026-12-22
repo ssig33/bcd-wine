@@ -940,8 +940,27 @@ static BOOL zero_mitigation_policy_enabled(void)
 BOOL WINAPI /* DECLSPEC_HOTPATCH */ GetProcessMitigationPolicy( HANDLE process, PROCESS_MITIGATION_POLICY policy,
                                                           void *buffer, SIZE_T length )
 {
+    static LONG said;   /* madeira-bcd: zero-mitigation-diag (tools/patch-wine-zero-mitigation-diag.py, night round 2026-11-11, Glyphica 8YHNJ0) */
+    BOOL zeroed = FALSE;
+
     FIXME( "(%p, %u, %p, %Iu): stub\n", process, policy, buffer, length );
-    if (buffer && length && length <= 16 && zero_mitigation_policy_enabled()) memset( buffer, 0, length );
+    if (buffer && length && length <= 16 && zero_mitigation_policy_enabled())
+    {
+        memset( buffer, 0, length );
+        zeroed = TRUE;
+    }
+    if (InterlockedIncrement( &said ) <= 8)
+        FIXME( "madeira-bcd: ZERO_MITIGATION_POLICY enabled=%d zeroed=%d policy=%u length=%Iu first_dword=%08lx\n",
+               zero_mitigation_policy_enabled(), zeroed, policy, length, (buffer && length >= 4) ? *(DWORD *)buffer : 0 );
+    return TRUE;
+}
+
+/* madeira-bcd: zero-mitigation-diag: exported by kernelbase-optin.dll only (the shipped kernelbase.dll is a committed binary without it). ChakraCore
+ * (api-ms-win-core-memory-l1-1-3.dll, routed to kernelbase) looks it up when its control-flow-guard probe says the bit is set and calls
+ * RaiseFailFastException when it is missing (Glyphica). Control flow guard is not enforced here: every call succeeds. */
+BOOL WINAPI SetProcessValidCallTargets( HANDLE process, void *address, SIZE_T size, ULONG count, void *info )
+{
+    FIXME( "(%p, %p, %Iu, %lu, %p): stub\n", process, address, size, count, info );
     return TRUE;
 }
 
