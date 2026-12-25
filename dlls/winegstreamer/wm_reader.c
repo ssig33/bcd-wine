@@ -2639,7 +2639,11 @@ static HRESULT WINAPI reader_SetReadStreamSamples(IWMSyncReader2 *iface, WORD st
                 stream_number, compressed, hr);
         stream->read_compressed = old_compressed;
         if (FAILED(reinit_stream(reader)))
+        {
+            /* IWMSyncReader2::Close() does nothing without a parser. */
             ERR("Failed to restore the previous parser.\n");
+            free_streams(reader);
+        }
     }
 
     LeaveCriticalSection(&reader->cs);
