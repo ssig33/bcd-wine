@@ -189,3 +189,9 @@ that repository's `THIRD-PARTY-NOTICES.md`.
   > Copyright 2026 thebcd69 (BCD)
   > BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 
+## Commits taken from upstream Wine and Madeira's Wine
+
+Each keeps its author and names the original commit (`cherry picked from commit`); LGPL-2.1-or-later.
+
+- Wine 12.0-rc2 to 12.0-rc3 (`wine/wine`): all 77 commits.
+- `68516d3f86a` and part of `3ec1848deb5` (`camhoc/wine`), author allen.
