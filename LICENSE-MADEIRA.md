@@ -194,4 +194,8 @@ that repository's `THIRD-PARTY-NOTICES.md`.
 Each keeps its author and names the original commit (`cherry picked from commit`); LGPL-2.1-or-later.
 
 - Wine 12.0-rc2 to 12.0-rc3 (`wine/wine`): all 77 commits.
+- After 12.0-rc3 up to `4b6832c7412` (`wine/wine`): all 24 commits.
 - `68516d3f86a` and part of `3ec1848deb5` (`camhoc/wine`), author allen.
+- Parts of `6a2d870c2e7` (`camhoc/wine`), author camhoc: the C runtime's data at thread detach, `reversebits()` in vkd3d-shader's HLSL
+  compiler, and two that follow Highball (`gauthierpiarrette/highball-engine`, LGPL-2.1-or-later): the TCP table (`patches-arm64/0067`)
+  and the blue sums of swscale's YUV to RGB (`patches-arm64/0037`).
