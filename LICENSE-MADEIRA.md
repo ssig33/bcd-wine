@@ -199,3 +199,5 @@ Each keeps its author and names the original commit (`cherry picked from commit`
 - Parts of `6a2d870c2e7` (`camhoc/wine`), author camhoc: the C runtime's data at thread detach, `reversebits()` in vkd3d-shader's HLSL
   compiler, and two that follow Highball (`gauthierpiarrette/highball-engine`, LGPL-2.1-or-later): the TCP table (`patches-arm64/0067`)
   and the blue sums of swscale's YUV to RGB (`patches-arm64/0037`).
+- Parts of `eac99344da9` (`camhoc/wine`), author camhoc: `vcruntime140_1` imports `__C_specific_handler` from ntdll, and system32's `reg.exe`
+  shows the 64-bit registry.
