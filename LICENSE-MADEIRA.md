@@ -201,3 +201,6 @@ Each keeps its author and names the original commit (`cherry picked from commit`
   and the blue sums of swscale's YUV to RGB (`patches-arm64/0037`).
 - Parts of `eac99344da9` (`camhoc/wine`), author camhoc: `vcruntime140_1` imports `__C_specific_handler` from ntdll, and system32's `reg.exe`
   shows the 64-bit registry.
+- `50026a0f8ea` (`wenze-allen/wine`), author allen: the DMO wrapper stops without waiting for a buffer; its switch is from `4ec486a8f78`
+  (`camhoc/wine`).
+- Part of `4ec486a8f78` (`camhoc/wine`), author camhoc: FAudio's cue properties for a track whose wave has ended.
